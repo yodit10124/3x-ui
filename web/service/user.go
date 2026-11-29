@@ -116,9 +116,20 @@ func (s *UserService) UpdateUser(id int, username string, password string) (stri
 		return "", err
 	}
 
-	// M-2: changing the password must NOT silently disable two-factor
-	// authentication. 2FA stays exactly as it was; disabling it is a
-	// separate, explicit action (CLI reset path in main.go).
+	// 2026-11-30, per Uty: do NOT force 2FA to stay enabled. A web
+	// password change disables two-factor authentication and clears
+	// its token (upstream behaviour; reverses the M-2 fix from the
+	// 2026-11-25 audit, which kept 2FA on across password changes).
+	twoFactorEnable, err := s.settingService.GetTwoFactorEnable()
+	if err != nil {
+		return "", err
+	}
+
+	if twoFactorEnable {
+		s.settingService.SetTwoFactorEnable(false)
+		s.settingService.SetTwoFactorToken("")
+	}
+
 	if err := db.Model(model.User{}).
 		Where("id = ?", id).
 		Updates(map[string]any{"username": username, "password": hashedPassword}).
