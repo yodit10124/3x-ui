@@ -146,6 +146,18 @@ func (a *InboundController) addInbound(c *gin.Context) {
 		jsonMsg(c, I18nWeb(c, "pages.inbounds.toasts.inboundCreateSuccess"), err)
 		return
 	}
+	// L-8: mass-assignment guard. The body binds straight into
+	// model.Inbound, so a supplied id turned the create into an
+	// upsert overwriting that row, and supplied clientStats were
+	// saved as association rows. A new inbound starts with no id,
+	// no stats, and zeroed counters. (importInbound deliberately
+	// keeps clientStats; it is a separate handler.)
+	inbound.Id = 0
+	inbound.ClientStats = nil
+	inbound.Up = 0
+	inbound.Down = 0
+	inbound.AllTime = 0
+	inbound.LastTrafficResetTime = 0
 	user := session.GetLoginUser(c)
 	inbound.UserId = user.Id
 	if inbound.Listen == "" || inbound.Listen == "0.0.0.0" || inbound.Listen == "::" || inbound.Listen == "::0" {
@@ -201,6 +213,9 @@ func (a *InboundController) updateInbound(c *gin.Context) {
 		jsonMsg(c, I18nWeb(c, "pages.inbounds.toasts.inboundUpdateSuccess"), err)
 		return
 	}
+	// L-8: the path id is authoritative; a body id must not
+	// redirect the update at a different inbound.
+	inbound.Id = id
 	inbound, needRestart, err := a.inboundService.UpdateInbound(inbound)
 	if err != nil {
 		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)

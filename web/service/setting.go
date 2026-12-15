@@ -18,6 +18,8 @@ import (
 	"github.com/mhsanaei/3x-ui/v2/util/reflect_util"
 	"github.com/mhsanaei/3x-ui/v2/web/entity"
 	"github.com/mhsanaei/3x-ui/v2/xray"
+
+	"gorm.io/gorm"
 )
 
 //go:embed config.json
@@ -235,6 +237,10 @@ func (s *SettingService) getSetting(key string) (*model.Setting, error) {
 		// "use the default".
 		return nil, common.NewError("database is not initialized")
 	}
+	return s.getSettingFrom(db, key)
+}
+
+func (s *SettingService) getSettingFrom(db *gorm.DB, key string) (*model.Setting, error) {
 	setting := &model.Setting{}
 	err := db.Model(model.Setting{}).Where("key = ?", key).First(setting).Error
 	if err != nil {
@@ -243,7 +249,10 @@ func (s *SettingService) getSetting(key string) (*model.Setting, error) {
 	return setting, nil
 }
 
-func (s *SettingService) saveSetting(key string, value string) error {
+// validateSettingValue runs the save-time checks for one setting
+// without writing anything, so UpdateAllSetting can validate the
+// whole batch before the first field lands (L-9).
+func validateSettingValue(key string, value string) error {
 	// The external traffic report posts every client's email and
 	// counters to this URL every 10s (M-1): never let an internal,
 	// reserved, or unresolvable target be stored. Empty means disabled.
@@ -254,8 +263,24 @@ func (s *SettingService) saveSetting(key string, value string) error {
 			return err
 		}
 	}
-	setting, err := s.getSetting(key)
-	db := database.GetDB()
+	return nil
+}
+
+func (s *SettingService) saveSetting(key string, value string) error {
+	if err := validateSettingValue(key, value); err != nil {
+		return err
+	}
+	return s.saveSettingTo(database.GetDB(), key, value)
+}
+
+// saveSettingTo writes one setting through db (the global handle or
+// a transaction). Callers must have run validateSettingValue first;
+// saveSetting does, UpdateAllSetting validates the whole batch.
+func (s *SettingService) saveSettingTo(db *gorm.DB, key string, value string) error {
+	if db == nil {
+		return common.NewError("database is not initialized")
+	}
+	setting, err := s.getSettingFrom(db, key)
 	if database.IsNotFound(err) {
 		return db.Create(&model.Setting{
 			Key:   key,
@@ -663,7 +688,8 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting) error {
 	v := reflect.ValueOf(allSetting).Elem()
 	t := reflect.TypeFor[entity.AllSetting]()
 	fields := reflect_util.GetFields(t)
-	errs := make([]error, 0)
+	type keyValue struct{ key, value string }
+	pairs := make([]keyValue, 0, len(fields))
 	for _, field := range fields {
 		key := field.Tag.Get("json")
 		fieldV := v.FieldByName(field.Name)
@@ -673,12 +699,34 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting) error {
 		if secretSettingKeys[key] && value == "******" {
 			continue
 		}
-		err := s.saveSetting(key, value)
-		if err != nil {
-			errs = append(errs, err)
+		pairs = append(pairs, keyValue{key, value})
+	}
+
+	// L-9: validate the whole batch before writing anything. The
+	// old loop saved field by field, so e.g. a rejected
+	// externalTrafficInformURI still left externalTrafficInformEnable
+	// (an earlier field) switched on — the API reported an error
+	// while part of the update had already taken effect.
+	for _, pair := range pairs {
+		if err := validateSettingValue(pair.key, pair.value); err != nil {
+			return err
 		}
 	}
-	return common.Combine(errs...)
+
+	db := database.GetDB()
+	if db == nil {
+		return common.NewError("database is not initialized")
+	}
+	// One transaction: a database failure mid-batch must not leave
+	// half the settings applied either.
+	return db.Transaction(func(tx *gorm.DB) error {
+		for _, pair := range pairs {
+			if err := s.saveSettingTo(tx, pair.key, pair.value); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *SettingService) GetDefaultXrayConfig() (any, error) {

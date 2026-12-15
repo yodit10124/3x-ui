@@ -5,6 +5,8 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"net"
 	"sort"
 	"strings"
 	"time"
@@ -132,8 +134,16 @@ func (s *InboundService) checkPortExist(listen string, port int, ignoreId int) (
 }
 
 func (s *InboundService) GetClients(inbound *model.Inbound) ([]model.Client, error) {
+	if strings.TrimSpace(inbound.Settings) == "" {
+		return nil, nil
+	}
 	settings := map[string][]model.Client{}
-	json.Unmarshal([]byte(inbound.Settings), &settings)
+	// L-10: surface malformed settings instead of treating them as
+	// "no clients". In updateClientTraffics that misreading marked
+	// every existing client as removed and deleted their stats rows.
+	if err := json.Unmarshal([]byte(inbound.Settings), &settings); err != nil {
+		return nil, err
+	}
 	if settings == nil {
 		return nil, fmt.Errorf("setting is null")
 	}
@@ -143,6 +153,49 @@ func (s *InboundService) GetClients(inbound *model.Inbound) ([]model.Client, err
 		return nil, nil
 	}
 	return clients, nil
+}
+
+// settingsClients extracts the "clients" array from a parsed inbound
+// settings object (L-10). Stored settings can carry a non-array
+// clients value (written before write-side validation, or edited by
+// hand); the unchecked type assertions this replaces panicked — a
+// 500 in request paths, a crashed process in the traffic jobs.
+func settingsClients(settings map[string]any) ([]any, bool) {
+	clients, ok := settings["clients"].([]any)
+	return clients, ok
+}
+
+// validateInboundFields checks the scalar fields and JSON blobs
+// shared by AddInbound and UpdateInbound (L-10/L-12), aligned with
+// the import path's per-row checks
+// (database.ValidateImportedXrayConfig): port 1-65535, listen empty
+// or a literal IP (a crafted listen could otherwise break out of
+// the generated Xray config JSON), and settings/streamSettings/
+// sniffing, when present, a JSON object — garbage stored here only
+// exploded at the next Xray restart. A port equal to the panel's
+// own is deliberately not rejected: with different listen addresses
+// the two can legitimately coexist, and checkPortExist already
+// guards inbound-vs-inbound collisions.
+func validateInboundFields(inbound *model.Inbound) error {
+	if inbound.Port < 1 || inbound.Port > 65535 {
+		return common.NewErrorf("invalid inbound port %d", inbound.Port)
+	}
+	if inbound.Listen != "" && net.ParseIP(inbound.Listen) == nil {
+		return common.NewErrorf("invalid inbound listen address %q", inbound.Listen)
+	}
+	for _, field := range []struct{ name, value string }{
+		{"settings", inbound.Settings},
+		{"streamSettings", inbound.StreamSettings},
+		{"sniffing", inbound.Sniffing},
+	} {
+		if strings.TrimSpace(field.value) == "" {
+			continue
+		}
+		if !json.Valid([]byte(field.value)) || !strings.HasPrefix(strings.TrimSpace(field.value), "{") {
+			return common.NewErrorf("invalid inbound %s: must be a JSON object", field.name)
+		}
+	}
+	return nil
 }
 
 func (s *InboundService) getAllEmails() ([]string, error) {
@@ -263,6 +316,16 @@ func (s *InboundService) AddInbound(inbound *model.Inbound) (*model.Inbound, boo
 	if !model.IsValidInboundProtocol(inbound.Protocol) {
 		return inbound, false, common.NewError("Unsupported protocol:", string(inbound.Protocol))
 	}
+	// L-10/L-12: port range, listen shape, JSON blobs.
+	if err := validateInboundFields(inbound); err != nil {
+		return inbound, false, err
+	}
+	// L-8: AddInbound always creates. A caller-supplied Id would
+	// turn tx.Save below into an upsert overwriting that row (the
+	// import path already zeroes Id; ClientStats are deliberately
+	// kept there so imported traffic history survives, which is
+	// why only the controller's add handler discards them).
+	inbound.Id = 0
 	exist, err := s.checkPortExist(inbound.Listen, inbound.Port, 0)
 	if err != nil {
 		return inbound, false, err
@@ -513,6 +576,10 @@ func (s *InboundService) UpdateInbound(inbound *model.Inbound) (*model.Inbound, 
 	if !model.IsValidInboundProtocol(inbound.Protocol) {
 		return inbound, false, common.NewError("Unsupported protocol:", string(inbound.Protocol))
 	}
+	// L-10/L-12: same field checks as AddInbound.
+	if err := validateInboundFields(inbound); err != nil {
+		return inbound, false, err
+	}
 	exist, err := s.checkPortExist(inbound.Listen, inbound.Port, inbound.Id)
 	if err != nil {
 		return inbound, false, err
@@ -657,7 +724,11 @@ func (s *InboundService) UpdateInbound(inbound *model.Inbound) (*model.Inbound, 
 	}
 	s.xrayApi.Close()
 
-	return inbound, needRestart, tx.Save(oldInbound).Error
+	// Assign to err so the deferred commit/rollback sees a Save
+	// failure; returning it directly left err nil and the defer
+	// committed the partial transaction.
+	err = tx.Save(oldInbound).Error
+	return inbound, needRestart, err
 }
 
 func (s *InboundService) buildRuntimeInboundForAPI(tx *gorm.DB, inbound *model.Inbound) (*model.Inbound, error) {
@@ -798,7 +869,11 @@ func (s *InboundService) AddInboundClient(data *model.Inbound) (bool, error) {
 		return false, err
 	}
 
-	interfaceClients := settings["clients"].([]any)
+	// L-10: a non-array clients value must error, not panic.
+	interfaceClients, ok := settingsClients(settings)
+	if !ok {
+		return false, common.NewError("invalid inbound settings: clients is not an array")
+	}
 	// Add timestamps for new clients being appended
 	nowTs := time.Now().Unix() * 1000
 	for i := range interfaceClients {
@@ -851,7 +926,18 @@ func (s *InboundService) AddInboundClient(data *model.Inbound) (bool, error) {
 		return false, err
 	}
 
-	oldClients := oldSettings["clients"].([]any)
+	if oldSettings == nil {
+		oldSettings = map[string]any{}
+	}
+	oldClients, ok := settingsClients(oldSettings)
+	if !ok {
+		// No clients array stored yet (e.g. settings "{}"): start one.
+		// A present-but-non-array value is malformed stored data.
+		if _, present := oldSettings["clients"]; present {
+			return false, common.NewError("invalid stored inbound settings: clients is not an array")
+		}
+		oldClients = []any{}
+	}
 	oldClients = append(oldClients, interfaceClients...)
 
 	oldSettings["clients"] = oldClients
@@ -882,7 +968,7 @@ func (s *InboundService) AddInboundClient(data *model.Inbound) (bool, error) {
 			if client.Enable {
 				cipher := ""
 				if oldInbound.Protocol == "shadowsocks" {
-					cipher = oldSettings["method"].(string)
+					cipher, _ = oldSettings["method"].(string) // L-10: ok-form, missing method degrades to needRestart
 				}
 				err1 := s.xrayApi.AddUser(string(oldInbound.Protocol), oldInbound.Tag, map[string]any{
 					"email":    client.Email,
@@ -906,7 +992,11 @@ func (s *InboundService) AddInboundClient(data *model.Inbound) (bool, error) {
 	}
 	s.xrayApi.Close()
 
-	return needRestart, tx.Save(oldInbound).Error
+	// Assign to err so the deferred commit/rollback sees a Save
+	// failure; returning it directly left err nil and the defer
+	// committed the partial transaction.
+	err = tx.Save(oldInbound).Error
+	return needRestart, err
 }
 
 func (s *InboundService) generateRandomCredential(targetProtocol model.Protocol) string {
@@ -1080,13 +1170,23 @@ func (s *InboundService) DelInboundClient(inboundId int, clientId string) (bool,
 		client_key = "auth"
 	}
 
-	interfaceClients := settings["clients"].([]any)
+	// L-10: malformed stored settings must error, not panic.
+	interfaceClients, ok := settingsClients(settings)
+	if !ok {
+		return false, common.NewError("invalid stored inbound settings: clients is not an array")
+	}
 	var newClients []any
 	needApiDel := false
 	clientFound := false
 	for _, client := range interfaceClients {
-		c := client.(map[string]any)
-		c_id := c[client_key].(string)
+		c, ok := client.(map[string]any)
+		if !ok {
+			// Preserve entries we cannot interpret instead of
+			// silently dropping them from the stored settings.
+			newClients = append(newClients, client)
+			continue
+		}
+		c_id, _ := c[client_key].(string)
 		if c_id == clientId {
 			clientFound = true
 			email, _ = c["email"].(string)
@@ -1159,6 +1259,19 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 	if err != nil {
 		return false, err
 	}
+	// L-10: the replacement client is clients[0] below; an empty
+	// list panicked instead of returning an error.
+	if len(clients) == 0 {
+		return false, common.NewError("no client provided")
+	}
+
+	// L-7: same email gate as the other three client write paths
+	// (AddInbound, UpdateInbound, AddInboundClient). This one was
+	// missing, so a crafted email with a newline or "||" could
+	// still be stored here and forge fail2ban [LIMIT_IP] lines.
+	if err := validateClientEmails(clients); err != nil {
+		return false, err
+	}
 
 	var settings map[string]any
 	err = json.Unmarshal([]byte(data.Settings), &settings)
@@ -1166,7 +1279,10 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 		return false, err
 	}
 
-	interfaceClients := settings["clients"].([]any)
+	interfaceClients, ok := settingsClients(settings)
+	if !ok || len(interfaceClients) == 0 {
+		return false, common.NewError("invalid inbound settings: clients is not a non-empty array")
+	}
 
 	oldInbound, err := s.GetInbound(data.Id)
 	if err != nil {
@@ -1224,7 +1340,10 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 	if err != nil {
 		return false, err
 	}
-	settingsClients := oldSettings["clients"].([]any)
+	settingsClients, ok := settingsClients(oldSettings)
+	if !ok || clientIndex < 0 || clientIndex >= len(settingsClients) {
+		return false, common.NewError("invalid stored inbound settings: clients is not an array")
+	}
 	// Preserve created_at and set updated_at for the replacing client
 	var preservedCreated any
 	if clientIndex >= 0 && clientIndex < len(settingsClients) {
@@ -1313,7 +1432,7 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 			if clients[0].Enable {
 				cipher := ""
 				if oldInbound.Protocol == "shadowsocks" {
-					cipher = oldSettings["method"].(string)
+					cipher, _ = oldSettings["method"].(string) // L-10: ok-form, missing method degrades to needRestart
 				}
 				err1 := s.xrayApi.AddUser(string(oldInbound.Protocol), oldInbound.Tag, map[string]any{
 					"email":    clients[0].Email,
@@ -1492,14 +1611,24 @@ func (s *InboundService) adjustTraffics(tx *gorm.DB, dbClientTraffics []*xray.Cl
 		for inbound_index := range inbounds {
 			settings := map[string]any{}
 			json.Unmarshal([]byte(inbounds[inbound_index].Settings), &settings)
-			clients, ok := settings["clients"].([]any)
+			clients, ok := settingsClients(settings)
 			if ok {
 				var newClients []any
 				for client_index := range clients {
-					c := clients[client_index].(map[string]any)
+					// L-10: ok-form assertions — this runs in the
+					// traffic job, where a panic crashes the panel.
+					// Malformed entries are preserved as-is.
+					c, ok := clients[client_index].(map[string]any)
+					if !ok {
+						newClients = append(newClients, clients[client_index])
+						continue
+					}
 					for traffic_index := range dbClientTraffics {
 						if dbClientTraffics[traffic_index].ExpiryTime < 0 && c["email"] == dbClientTraffics[traffic_index].Email {
-							oldExpiryTime := c["expiryTime"].(float64)
+							oldExpiryTime, ok := c["expiryTime"].(float64)
+							if !ok {
+								break
+							}
 							newExpiryTime := (time.Now().Unix() * 1000) - int64(oldExpiryTime)
 							c["expiryTime"] = newExpiryTime
 							c["updated_at"] = time.Now().Unix() * 1000
@@ -1575,11 +1704,19 @@ func (s *InboundService) autoRenewClients(tx *gorm.DB) (bool, int64, error) {
 	for inbound_index := range inbounds {
 		settings := map[string]any{}
 		json.Unmarshal([]byte(inbounds[inbound_index].Settings), &settings)
-		clients := settings["clients"].([]any)
+		// L-10: ok-form assertions — a malformed stored settings
+		// blob must not panic the traffic job and crash the panel.
+		clients, ok := settingsClients(settings)
+		if !ok {
+			continue
+		}
 		for client_index := range clients {
-			c := clients[client_index].(map[string]any)
+			c, ok := clients[client_index].(map[string]any)
+			if !ok {
+				continue
+			}
 			for traffic_index, traffic := range traffics {
-				if traffic.Email == c["email"].(string) {
+				if email, _ := c["email"].(string); traffic.Email == email {
 					newExpiryTime := traffic.ExpiryTime
 					for newExpiryTime < now {
 						newExpiryTime += (int64(traffic.Reset) * 86400000)
@@ -1978,10 +2115,17 @@ func (s *InboundService) ToggleClientEnableByEmail(clientEmail string) (bool, bo
 	if err != nil {
 		return false, false, err
 	}
-	clients := settings["clients"].([]any)
+	// L-10: malformed stored settings must error, not panic.
+	clients, ok := settingsClients(settings)
+	if !ok {
+		return false, false, common.NewError("invalid stored inbound settings: clients is not an array")
+	}
 	var newClients []any
 	for client_index := range clients {
-		c := clients[client_index].(map[string]any)
+		c, ok := clients[client_index].(map[string]any)
+		if !ok {
+			continue
+		}
 		if c["email"] == clientEmail {
 			c["enable"] = !clientOldEnabled
 			c["updated_at"] = time.Now().Unix() * 1000
@@ -2058,10 +2202,17 @@ func (s *InboundService) ResetClientIpLimitByEmail(clientEmail string, count int
 	if err != nil {
 		return false, err
 	}
-	clients := settings["clients"].([]any)
+	// L-10: malformed stored settings must error, not panic.
+	clients, ok := settingsClients(settings)
+	if !ok {
+		return false, common.NewError("invalid stored inbound settings: clients is not an array")
+	}
 	var newClients []any
 	for client_index := range clients {
-		c := clients[client_index].(map[string]any)
+		c, ok := clients[client_index].(map[string]any)
+		if !ok {
+			continue
+		}
 		if c["email"] == clientEmail {
 			c["limitIp"] = count
 			c["updated_at"] = time.Now().Unix() * 1000
@@ -2117,10 +2268,17 @@ func (s *InboundService) ResetClientExpiryTimeByEmail(clientEmail string, expiry
 	if err != nil {
 		return false, err
 	}
-	clients := settings["clients"].([]any)
+	// L-10: malformed stored settings must error, not panic.
+	clients, ok := settingsClients(settings)
+	if !ok {
+		return false, common.NewError("invalid stored inbound settings: clients is not an array")
+	}
 	var newClients []any
 	for client_index := range clients {
-		c := clients[client_index].(map[string]any)
+		c, ok := clients[client_index].(map[string]any)
+		if !ok {
+			continue
+		}
 		if c["email"] == clientEmail {
 			c["expiryTime"] = expiry_time
 			c["updated_at"] = time.Now().Unix() * 1000
@@ -2179,10 +2337,17 @@ func (s *InboundService) ResetClientTrafficLimitByEmail(clientEmail string, tota
 	if err != nil {
 		return false, err
 	}
-	clients := settings["clients"].([]any)
+	// L-10: malformed stored settings must error, not panic.
+	clients, ok := settingsClients(settings)
+	if !ok {
+		return false, common.NewError("invalid stored inbound settings: clients is not an array")
+	}
 	var newClients []any
 	for client_index := range clients {
-		c := clients[client_index].(map[string]any)
+		c, ok := clients[client_index].(map[string]any)
+		if !ok {
+			continue
+		}
 		if c["email"] == clientEmail {
 			c["totalGB"] = totalGB * 1024 * 1024 * 1024
 			c["updated_at"] = time.Now().Unix() * 1000
@@ -2242,7 +2407,7 @@ func (s *InboundService) ResetClientTraffic(id int, clientEmail string) (bool, e
 					if err != nil {
 						return false, err
 					}
-					cipher = oldSettings["method"].(string)
+					cipher, _ = oldSettings["method"].(string) // L-10: ok-form, missing method degrades to needRestart
 				}
 				err1 := s.xrayApi.AddUser(string(inbound.Protocol), inbound.Tag, map[string]any{
 					"email":    client.Email,
@@ -2378,15 +2543,22 @@ func (s *InboundService) DelDepletedClients(id int) (err error) {
 			return err
 		}
 
-		oldClients := oldSettings["clients"].([]any)
+		// L-10: malformed stored settings must error, not panic.
+		oldClients, ok := settingsClients(oldSettings)
+		if !ok {
+			return common.NewError("invalid stored inbound settings: clients is not an array")
+		}
 		var newClients []any
 		for _, client := range oldClients {
 			deplete := false
-			c := client.(map[string]any)
-			for _, email := range emails {
-				if email == c["email"].(string) {
-					deplete = true
-					break
+			c, ok := client.(map[string]any)
+			if ok {
+				clientEmail, _ := c["email"].(string)
+				for _, email := range emails {
+					if email == clientEmail {
+						deplete = true
+						break
+					}
 				}
 			}
 			if !deplete {
@@ -2563,6 +2735,15 @@ func (s *InboundService) GetClientTrafficByEmail(email string) (traffic *xray.Cl
 }
 
 func (s *InboundService) UpdateClientTrafficByEmail(email string, upload int64, download int64) error {
+	// L-10: counters are byte counts; a negative value corrupts the
+	// quota accounting, and upload+download below must not wrap
+	// int64 into a negative all_time floor.
+	if upload < 0 || download < 0 {
+		return common.NewErrorf("traffic values must not be negative: upload %d, download %d", upload, download)
+	}
+	if upload > math.MaxInt64-download {
+		return common.NewError("traffic values are too large")
+	}
 	db := database.GetDB()
 
 	// Keep all_time monotonic: it represents historical cumulative usage and
@@ -2781,7 +2962,13 @@ func (s *InboundService) MigrationRequirements() {
 			// Fix Client configuration problems
 			var newClients []any
 			for client_index := range clients {
-				c := clients[client_index].(map[string]any)
+				// L-10: this migration runs at startup; a malformed
+				// stored entry must not panic it. Preserve as-is.
+				c, ok := clients[client_index].(map[string]any)
+				if !ok {
+					newClients = append(newClients, clients[client_index])
+					continue
+				}
 
 				// Add email='' if it is not exists
 				if _, ok := c["email"]; !ok {
@@ -2856,7 +3043,10 @@ func (s *InboundService) MigrationRequirements() {
 						if domainMap, ok := domain.(map[string]any); ok {
 							domainMap["forceTls"] = "same"
 							domainMap["port"] = ep.Port
-							domainMap["dest"] = domainMap["domain"].(string)
+							// L-10: ok-form; startup migration must not panic.
+							if dest, ok := domainMap["domain"].(string); ok {
+								domainMap["dest"] = dest
+							}
 							delete(domainMap, "domain")
 						}
 					}

@@ -157,6 +157,20 @@ func (s *CustomGeoService) validateAlias(alias string) error {
 	return nil
 }
 
+// redactURLForLog strips the query string and fragment before a
+// user-supplied URL goes into a log line: geo source URLs can carry
+// access tokens in the query, and the log file outlives the request.
+func redactURLForLog(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "(unparseable url)"
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.User = nil
+	return u.String()
+}
+
 func (s *CustomGeoService) sanitizeURL(raw string) (string, error) {
 	if raw == "" {
 		return "", ErrCustomGeoURLRequired
@@ -519,7 +533,7 @@ func (s *CustomGeoService) EnsureOnStartup() {
 		}
 		logger.Infof("custom geo startup id=%d alias=%s path=%s: missing or needs repair, probing source", r.Id, r.Alias, localPath)
 		if err := probeCustomGeoURL(r.Url); err != nil {
-			logger.Warningf("custom geo startup id=%d alias=%s url=%s: probe: %v (attempting download anyway)", r.Id, r.Alias, r.Url, err)
+			logger.Warningf("custom geo startup id=%d alias=%s url=%s: probe: %v (attempting download anyway)", r.Id, r.Alias, redactURLForLog(r.Url), err)
 		}
 		// On startup there is no restart to gate on (Xray starts
 		// later): a successful repair commits at once and its

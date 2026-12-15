@@ -8,6 +8,7 @@ import (
 
 	"github.com/mhsanaei/3x-ui/v2/database"
 	"github.com/mhsanaei/3x-ui/v2/database/model"
+	"github.com/mhsanaei/3x-ui/v2/web/entity"
 )
 
 func TestGetWSTrustedOrigins(t *testing.T) {
@@ -259,5 +260,122 @@ func TestSanitizeImportedSettings(t *testing.T) {
 	}
 	if mb != 50 {
 		t.Fatalf("geoMaxFileSizeMB = %d, want 50 (below the ceiling, untouched)", mb)
+	}
+}
+
+// TestUpdateAllSettingValidatesBeforeWriting (L-9, 2026-12-15
+// audit): a batch whose externalTrafficInformURI is rejected must
+// not leave earlier fields (the enable switch, the web port)
+// already applied.
+func TestUpdateAllSettingValidatesBeforeWriting(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	if err := database.InitDB(dbPath); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	t.Cleanup(func() { database.CloseDB() })
+
+	svc := &SettingService{}
+	all, err := svc.GetAllSetting()
+	if err != nil {
+		t.Fatalf("GetAllSetting: %v", err)
+	}
+	all.ExternalTrafficInformEnable = true
+	all.ExternalTrafficInformURI = "http://127.0.0.1:8080/hook"
+	all.WebPort = 2054
+	if err := svc.UpdateAllSetting(all); err == nil {
+		t.Fatal("UpdateAllSetting with loopback inform URI accepted, want an error")
+	}
+
+	enable, err := svc.GetExternalTrafficInformEnable()
+	if err != nil {
+		t.Fatalf("GetExternalTrafficInformEnable: %v", err)
+	}
+	if enable {
+		t.Fatal("externalTrafficInformEnable was applied despite the batch failing validation")
+	}
+	port, err := svc.GetPort()
+	if err != nil {
+		t.Fatalf("GetPort: %v", err)
+	}
+	if port != 2053 {
+		t.Fatalf("webPort = %d, want 2053 (batch must not partially apply)", port)
+	}
+
+	// A fully valid batch applies as a whole.
+	all.ExternalTrafficInformURI = "https://8.8.8.8/hook"
+	if err := svc.UpdateAllSetting(all); err != nil {
+		t.Fatalf("valid UpdateAllSetting rejected: %v", err)
+	}
+	enable, err = svc.GetExternalTrafficInformEnable()
+	if err != nil || !enable {
+		t.Fatalf("externalTrafficInformEnable = %v, %v; want true", enable, err)
+	}
+	port, err = svc.GetPort()
+	if err != nil || port != 2054 {
+		t.Fatalf("webPort = %d, %v; want 2054", port, err)
+	}
+}
+
+// TestAllSettingCheckValidRanges (L-9): sessionMaxAge, geoMaxFileSizeMB
+// and webBasePath are validated at save time instead of silently
+// falling back or breaking routing on restart.
+func TestAllSettingCheckValidRanges(t *testing.T) {
+	base := func() *entity.AllSetting {
+		return &entity.AllSetting{
+			WebPort:          2053,
+			WebBasePath:      "/",
+			SessionMaxAge:    360,
+			GeoMaxFileSizeMB: 100,
+			TimeLocation:     "Local",
+		}
+	}
+	if err := base().CheckValid(); err != nil {
+		t.Fatalf("baseline settings rejected: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*entity.AllSetting)
+	}{
+		{"sessionMaxAge zero", func(s *entity.AllSetting) { s.SessionMaxAge = 0 }},
+		{"sessionMaxAge negative", func(s *entity.AllSetting) { s.SessionMaxAge = -30 }},
+		{"sessionMaxAge over a year", func(s *entity.AllSetting) { s.SessionMaxAge = 525601 }},
+		{"geoMaxFileSizeMB over ceiling", func(s *entity.AllSetting) { s.GeoMaxFileSizeMB = 101 }},
+		{"geoMaxFileSizeMB negative", func(s *entity.AllSetting) { s.GeoMaxFileSizeMB = -1 }},
+		{"webBasePath space", func(s *entity.AllSetting) { s.WebBasePath = "/a b/" }},
+		{"webBasePath query", func(s *entity.AllSetting) { s.WebBasePath = "/a?b/" }},
+		{"webBasePath dot segment", func(s *entity.AllSetting) { s.WebBasePath = "/a/../" }},
+		{"webBasePath empty segment", func(s *entity.AllSetting) { s.WebBasePath = "/a//b/" }},
+		{"webBasePath gin param", func(s *entity.AllSetting) { s.WebBasePath = "/:id/" }},
+		{"webBasePath gin wildcard", func(s *entity.AllSetting) { s.WebBasePath = "/*x/" }},
+		{"webBasePath backslash", func(s *entity.AllSetting) { s.WebBasePath = `/a\b/` }},
+	} {
+		s := base()
+		tc.mutate(s)
+		if err := s.CheckValid(); err == nil {
+			t.Fatalf("CheckValid(%s) accepted, want an error", tc.name)
+		}
+	}
+
+	// Values the UI or a stored legacy config can legitimately hold
+	// stay accepted: sessionMaxAge below the UI floor of 60 (works,
+	// may be API-set), geoMaxFileSizeMB 0 (read side uses default),
+	// ordinary base paths.
+	for _, tc := range []struct {
+		name   string
+		mutate func(*entity.AllSetting)
+	}{
+		{"sessionMaxAge 30", func(s *entity.AllSetting) { s.SessionMaxAge = 30 }},
+		{"sessionMaxAge one year", func(s *entity.AllSetting) { s.SessionMaxAge = 525600 }},
+		{"geoMaxFileSizeMB zero", func(s *entity.AllSetting) { s.GeoMaxFileSizeMB = 0 }},
+		{"webBasePath panel", func(s *entity.AllSetting) { s.WebBasePath = "/panel/" }},
+		{"webBasePath dashes underscores", func(s *entity.AllSetting) { s.WebBasePath = "/my-panel_1/" }},
+		{"webBasePath no slashes", func(s *entity.AllSetting) { s.WebBasePath = "panel" }},
+	} {
+		s := base()
+		tc.mutate(s)
+		if err := s.CheckValid(); err != nil {
+			t.Fatalf("CheckValid(%s) rejected: %v", tc.name, err)
+		}
 	}
 }

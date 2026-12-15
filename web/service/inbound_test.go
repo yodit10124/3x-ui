@@ -2,12 +2,14 @@ package service
 
 import (
 	"encoding/json"
+	"math"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/mhsanaei/3x-ui/v2/database"
 	"github.com/mhsanaei/3x-ui/v2/database/model"
+	"github.com/mhsanaei/3x-ui/v2/xray"
 )
 
 // N-2: InboundService.GetOnlineClients dereferenced the package-global
@@ -194,5 +196,262 @@ func TestUpdateInboundClientWithNilXrayProcess(t *testing.T) {
 	client, _ := clients[0].(map[string]any)
 	if got, _ := client["comment"].(string); got != "nil-xray" {
 		t.Fatalf("stored comment = %v, want nil-xray (change was not persisted)", client["comment"])
+	}
+}
+
+// TestUpdateInboundClientRejectsInvalidEmail (L-7, 2026-12-15
+// audit): UpdateInboundClient was the one client write path without
+// the email gate, so a newline/"||" email could still be stored
+// here and forge fail2ban [LIMIT_IP] lines.
+func TestUpdateInboundClientRejectsInvalidEmail(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	if err := database.InitDB(dbPath); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	t.Cleanup(func() { database.CloseDB() })
+
+	oldP := p
+	p = nil
+	t.Cleanup(func() { p = oldP })
+
+	svc := &InboundService{}
+	const clientID = "22222222-2222-4222-8222-222222222222"
+	created, _, err := svc.AddInbound(&model.Inbound{
+		Protocol: "vmess", Port: 10003, Listen: "0.0.0.0",
+		Settings: `{"clients":[{"id":"` + clientID + `","email":"old@example.com","enable":true}]}`,
+	})
+	if err != nil {
+		t.Fatalf("AddInbound: %v", err)
+	}
+
+	updated := *created
+	updated.Settings = `{"clients":[{"id":"` + clientID + `","email":"evil\n|| 1.2.3.4","enable":true}]}`
+	if _, err := svc.UpdateInboundClient(&updated, clientID); err == nil ||
+		!strings.Contains(err.Error(), "invalid client email") {
+		t.Fatalf("UpdateInboundClient(bad email) err = %v, want an invalid-client-email error", err)
+	}
+
+	stored, err := svc.GetInbound(created.Id)
+	if err != nil {
+		t.Fatalf("GetInbound: %v", err)
+	}
+	if !strings.Contains(stored.Settings, "old@example.com") {
+		t.Fatalf("stored settings changed despite rejection: %s", stored.Settings)
+	}
+}
+
+// TestUpdateInboundClientNoClients (L-10): an empty or malformed
+// clients list must return an error, not panic on clients[0] or an
+// unchecked type assertion.
+func TestUpdateInboundClientNoClients(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	if err := database.InitDB(dbPath); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	t.Cleanup(func() { database.CloseDB() })
+
+	svc := &InboundService{}
+	for _, settings := range []string{
+		`{"clients":[]}`,
+		`{"clients":"not-an-array"}`,
+		`{}`,
+		`not json`,
+	} {
+		if _, err := svc.UpdateInboundClient(&model.Inbound{Id: 1, Settings: settings}, "x"); err == nil {
+			t.Fatalf("UpdateInboundClient(settings %s) accepted, want an error", settings)
+		}
+	}
+}
+
+// TestAddInboundRejectsInvalidFields (L-10/L-12): port range, listen
+// shape (empty or literal IP, aligned with the import path), and
+// settings/streamSettings/sniffing JSON-object validity are checked
+// before anything is stored.
+func TestAddInboundRejectsInvalidFields(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	if err := database.InitDB(dbPath); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	t.Cleanup(func() { database.CloseDB() })
+
+	svc := &InboundService{}
+	base := func() *model.Inbound {
+		return &model.Inbound{
+			Protocol: "vless", Port: 10010, Listen: "0.0.0.0",
+			Settings: `{"clients":[]}`, StreamSettings: `{}`, Sniffing: `{}`,
+			Tag: "t-fields", Enable: false,
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*model.Inbound)
+	}{
+		{"port zero", func(in *model.Inbound) { in.Port = 0 }},
+		{"port negative", func(in *model.Inbound) { in.Port = -1 }},
+		{"port too large", func(in *model.Inbound) { in.Port = 65536 }},
+		{"listen hostname", func(in *model.Inbound) { in.Listen = "example.com" }},
+		{"listen json injection", func(in *model.Inbound) { in.Listen = `127.0.0.1","port":1` }},
+		{"settings not json", func(in *model.Inbound) { in.Settings = "not json" }},
+		{"settings array", func(in *model.Inbound) { in.Settings = "[]" }},
+		{"streamSettings not json", func(in *model.Inbound) { in.StreamSettings = "{" }},
+		{"sniffing not object", func(in *model.Inbound) { in.Sniffing = `"x"` }},
+	} {
+		in := base()
+		tc.mutate(in)
+		if _, _, err := svc.AddInbound(in); err == nil {
+			t.Fatalf("AddInbound(%s) accepted, want an error", tc.name)
+		}
+	}
+
+	// Legitimate shapes still pass: empty listen, IPv6 loopback,
+	// empty JSON blobs.
+	for i, listen := range []string{"", "::1", "127.0.0.1"} {
+		in := base()
+		in.Listen = listen
+		in.Port = 10020 + i
+		in.Tag = "t-ok-" + listen
+		in.StreamSettings = ""
+		in.Sniffing = ""
+		if _, _, err := svc.AddInbound(in); err != nil {
+			t.Fatalf("AddInbound(listen %q) err = %v, want it accepted", listen, err)
+		}
+	}
+}
+
+// TestUpdateInboundRejectsInvalidFields (L-10/L-12): same gates on
+// update, and the stored row is untouched on rejection.
+func TestUpdateInboundRejectsInvalidFields(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	if err := database.InitDB(dbPath); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	t.Cleanup(func() { database.CloseDB() })
+
+	seed := &model.Inbound{
+		Protocol: "vless", Port: 10030, Listen: "0.0.0.0",
+		Settings: `{"clients":[]}`, Tag: "t-upd", Enable: false,
+	}
+	if err := database.GetDB().Create(seed).Error; err != nil {
+		t.Fatalf("seed inbound: %v", err)
+	}
+
+	svc := &InboundService{}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*model.Inbound)
+	}{
+		{"port zero", func(in *model.Inbound) { in.Port = 0 }},
+		{"listen hostname", func(in *model.Inbound) { in.Listen = "example.com" }},
+		{"settings garbage", func(in *model.Inbound) { in.Settings = "garbage" }},
+	} {
+		in := *seed
+		tc.mutate(&in)
+		if _, _, err := svc.UpdateInbound(&in); err == nil {
+			t.Fatalf("UpdateInbound(%s) accepted, want an error", tc.name)
+		}
+	}
+	stored, err := svc.GetInbound(seed.Id)
+	if err != nil {
+		t.Fatalf("GetInbound: %v", err)
+	}
+	if stored.Port != 10030 || stored.Listen != "0.0.0.0" {
+		t.Fatalf("stored inbound changed despite rejections: port %d listen %q", stored.Port, stored.Listen)
+	}
+}
+
+// TestAddInboundIgnoresSuppliedID (L-8): a caller-supplied Id must
+// not turn the create into an upsert overwriting that row.
+func TestAddInboundIgnoresSuppliedID(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	if err := database.InitDB(dbPath); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	t.Cleanup(func() { database.CloseDB() })
+
+	seed := &model.Inbound{
+		Protocol: "vless", Port: 10040, Listen: "0.0.0.0",
+		Settings: `{"clients":[]}`, Tag: "t-seed", Remark: "original", Enable: false,
+	}
+	if err := database.GetDB().Create(seed).Error; err != nil {
+		t.Fatalf("seed inbound: %v", err)
+	}
+
+	svc := &InboundService{}
+	created, _, err := svc.AddInbound(&model.Inbound{
+		Id: seed.Id, Protocol: "vless", Port: 10041, Listen: "0.0.0.0",
+		Settings: `{"clients":[]}`, Tag: "t-new", Remark: "attacker", Enable: false,
+	})
+	if err != nil {
+		t.Fatalf("AddInbound: %v", err)
+	}
+	if created.Id == seed.Id {
+		t.Fatalf("AddInbound reused supplied id %d, want a fresh row", seed.Id)
+	}
+	stored, err := svc.GetInbound(seed.Id)
+	if err != nil {
+		t.Fatalf("GetInbound: %v", err)
+	}
+	if stored.Remark != "original" || stored.Port != 10040 {
+		t.Fatalf("seed inbound overwritten: remark %q port %d", stored.Remark, stored.Port)
+	}
+}
+
+// TestGetClientsMalformedSettings (L-10): malformed settings surface
+// as an error instead of silently reading as "no clients".
+func TestGetClientsMalformedSettings(t *testing.T) {
+	svc := &InboundService{}
+	for _, settings := range []string{"not json", `{"clients":"x"}`, `{"clients":[{"email":123}]}`} {
+		if _, err := svc.GetClients(&model.Inbound{Settings: settings}); err == nil {
+			t.Fatalf("GetClients(%s) accepted, want an error", settings)
+		}
+	}
+	for _, settings := range []string{"", "{}", `{"clients":[]}`} {
+		clients, err := svc.GetClients(&model.Inbound{Settings: settings})
+		if err != nil || len(clients) != 0 {
+			t.Fatalf("GetClients(%q) = %v, %v; want no clients, no error", settings, clients, err)
+		}
+	}
+}
+
+// TestUpdateClientTrafficByEmailRejectsNegative (L-10): negative or
+// overflowing counters are refused and the stored row is untouched.
+func TestUpdateClientTrafficByEmailRejectsNegative(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	if err := database.InitDB(dbPath); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	t.Cleanup(func() { database.CloseDB() })
+
+	row := &xray.ClientTraffic{InboundId: 1, Email: "a@example.com", Enable: true, Up: 10, Down: 20, AllTime: 30}
+	if err := database.GetDB().Create(row).Error; err != nil {
+		t.Fatalf("seed client traffic: %v", err)
+	}
+
+	svc := &InboundService{}
+	for _, tc := range []struct{ up, down int64 }{
+		{-1, 0},
+		{0, -5},
+		{math.MaxInt64, 1},
+	} {
+		if err := svc.UpdateClientTrafficByEmail("a@example.com", tc.up, tc.down); err == nil {
+			t.Fatalf("UpdateClientTrafficByEmail(%d, %d) accepted, want an error", tc.up, tc.down)
+		}
+	}
+	var stored xray.ClientTraffic
+	if err := database.GetDB().Where("email = ?", "a@example.com").First(&stored).Error; err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if stored.Up != 10 || stored.Down != 20 || stored.AllTime != 30 {
+		t.Fatalf("row changed despite rejections: up %d down %d allTime %d", stored.Up, stored.Down, stored.AllTime)
+	}
+
+	if err := svc.UpdateClientTrafficByEmail("a@example.com", 30, 40); err != nil {
+		t.Fatalf("valid update rejected: %v", err)
+	}
+	if err := database.GetDB().Where("email = ?", "a@example.com").First(&stored).Error; err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if stored.Up != 30 || stored.Down != 40 || stored.AllTime != 70 {
+		t.Fatalf("valid update not applied: up %d down %d allTime %d", stored.Up, stored.Down, stored.AllTime)
 	}
 }

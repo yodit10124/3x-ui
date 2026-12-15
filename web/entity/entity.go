@@ -99,13 +99,49 @@ func (s *AllSetting) CheckValid() error {
 	if !strings.HasSuffix(s.WebBasePath, "/") {
 		s.WebBasePath += "/"
 	}
+	// L-9: the base path becomes a gin route-group prefix and the
+	// session cookie Path. Characters that change routing or URL
+	// parsing (?, #, %, backslash, gin's :param/*wildcard markers,
+	// whitespace/control) or dot segments can make routes
+	// unreachable or panic route registration on restart, locking
+	// the operator out. Reject them at save time instead. Plain
+	// segment characters (including non-ASCII) stay allowed.
+	if len(s.WebBasePath) > 128 {
+		return common.NewError("web base path is too long:", s.WebBasePath)
+	}
+	for _, r := range s.WebBasePath {
+		if r <= ' ' || r == 0x7f || strings.ContainsRune(`?#\%:*`, r) {
+			return common.NewError("web base path contains invalid character:", s.WebBasePath)
+		}
+	}
+	for _, segment := range strings.Split(strings.Trim(s.WebBasePath, "/"), "/") {
+		if s.WebBasePath != "/" && (segment == "" || segment == "." || segment == "..") {
+			return common.NewError("web base path contains an empty or dot segment:", s.WebBasePath)
+		}
+	}
 
 	if s.WebHSTSMaxAge < 0 {
 		return common.NewError("HSTS max-age must not be negative:", s.WebHSTSMaxAge)
 	}
 
-	if s.GeoMaxFileSizeMB < 0 {
-		return common.NewError("Geo max file size must not be negative:", s.GeoMaxFileSizeMB)
+	// L-9: cap at the same ceiling the read side clamps to
+	// (maxGeoMaxFileSizeMB in web/service/custom_geo.go, 100 MiB)
+	// and import sanitisation enforces. A larger stored value was
+	// never effective, so rejecting it here loses nothing. Zero
+	// stays allowed: the read side treats <= 0 as "use default".
+	if s.GeoMaxFileSizeMB < 0 || s.GeoMaxFileSizeMB > 100 {
+		return common.NewError("Geo max file size must be between 0 and 100 MiB:", s.GeoMaxFileSizeMB)
+	}
+
+	// L-9: a non-positive sessionMaxAge silently fell back to the
+	// 360-minute default at startup, so the stored value lied about
+	// the effective session lifetime. Reject it at save time. The
+	// UI floor is 60, but smaller positive values work and may
+	// already be stored via the API, so only <= 0 is rejected; the
+	// one-year ceiling keeps the minutes->duration conversion far
+	// from overflow.
+	if s.SessionMaxAge <= 0 || s.SessionMaxAge > 525600 {
+		return common.NewError("session max age must be between 1 and 525600 minutes:", s.SessionMaxAge)
 	}
 
 	_, err := time.LoadLocation(s.TimeLocation)
