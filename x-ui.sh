@@ -926,12 +926,16 @@ delete_ports() {
 }
 
 update_all_geofiles() {
-    update_geofiles "main"
-    update_geofiles "IR"
-    update_geofiles "RU"
+    local failed=0
+    update_geofiles "main" || failed=1
+    update_geofiles "IR" || failed=1
+    update_geofiles "RU" || failed=1
+    return ${failed}
 }
 
 update_geofiles() {
+    local dat_files dat_source dat remote_file dest tmp
+    local failed=0
     case "${1}" in
         "main")
             dat_files=(geoip geosite)
@@ -949,9 +953,31 @@ update_geofiles() {
     for dat in "${dat_files[@]}"; do
         # Remove suffix for remote filename (e.g., geoip_IR -> geoip)
         remote_file="${dat%%_*}"
-        curl -fLRo ${xui_folder}/bin/${dat}.dat -z ${xui_folder}/bin/${dat}.dat \
-            https://github.com/${dat_source}/releases/latest/download/${remote_file}.dat
+        dest="${xui_folder}/bin/${dat}.dat"
+        tmp="${dest}.tmp.$$"
+        # Download to a temp file and rename into place only on
+        # success. Writing straight over the live .dat leaves a
+        # truncated file behind when the transfer dies midway; the
+        # restart after the update then loads broken geo data (or
+        # Xray fails to start), and the fresh mtime makes later
+        # conditional requests 304 so the damage never heals.
+        # -z keeps the conditional request: on 304 curl creates no
+        # output file, so a missing/empty temp file means "already
+        # up to date" and the existing file stays untouched.
+        if curl -fLRo "${tmp}" -z "${dest}" \
+            "https://github.com/${dat_source}/releases/latest/download/${remote_file}.dat"; then
+            if [ -s "${tmp}" ]; then
+                mv -f "${tmp}" "${dest}"
+            else
+                rm -f "${tmp}"
+            fi
+        else
+            rm -f "${tmp}"
+            echo -e "${red}Failed to download ${dat}.dat; keeping the existing file.${plain}"
+            failed=1
+        fi
     done
+    return ${failed}
 }
 
 update_geo() {
@@ -967,24 +993,36 @@ update_geo() {
             show_menu
             ;;
         1)
-            update_geofiles "main"
-            echo -e "${green}Loyalsoldier datasets have been updated successfully!${plain}"
-            restart
+            if update_geofiles "main"; then
+                echo -e "${green}Loyalsoldier datasets have been updated successfully!${plain}"
+                restart
+            else
+                echo -e "${red}Loyalsoldier datasets update failed; existing geo files were kept and Xray was not restarted.${plain}"
+            fi
             ;;
         2)
-            update_geofiles "IR"
-            echo -e "${green}chocolate4u datasets have been updated successfully!${plain}"
-            restart
+            if update_geofiles "IR"; then
+                echo -e "${green}chocolate4u datasets have been updated successfully!${plain}"
+                restart
+            else
+                echo -e "${red}chocolate4u datasets update failed; existing geo files were kept and Xray was not restarted.${plain}"
+            fi
             ;;
         3)
-            update_geofiles "RU"
-            echo -e "${green}runetfreedom datasets have been updated successfully!${plain}"
-            restart
+            if update_geofiles "RU"; then
+                echo -e "${green}runetfreedom datasets have been updated successfully!${plain}"
+                restart
+            else
+                echo -e "${red}runetfreedom datasets update failed; existing geo files were kept and Xray was not restarted.${plain}"
+            fi
             ;;
         4)
-            update_all_geofiles
-            echo -e "${green}All geo files have been updated successfully!${plain}"
-            restart
+            if update_all_geofiles; then
+                echo -e "${green}All geo files have been updated successfully!${plain}"
+                restart
+            else
+                echo -e "${red}Geo files update failed; existing geo files were kept and Xray was not restarted.${plain}"
+            fi
             ;;
         *)
             echo -e "${red}Invalid option. Please select a valid number.${plain}\n"

@@ -63,6 +63,32 @@ func TestDownloadGeofile(t *testing.T) {
 		}
 	})
 
+	// Rollback of a first download (no file existed before, so no
+	// backup was kept) must remove the downloaded file, not leave
+	// it for the rollback restart to load.
+	t.Run("rollback of first download removes file", func(t *testing.T) {
+		ts := serve(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(newContent)
+		})
+		defer ts.Close()
+		dest := filepath.Join(t.TempDir(), "geoip.dat")
+		replaced, backupPath, err := downloadGeofile(ts.URL, dest)
+		if err != nil {
+			t.Fatalf("downloadGeofile: %v", err)
+		}
+		if !replaced {
+			t.Fatal("downloadGeofile should report the file replaced")
+		}
+		if backupPath != "" {
+			t.Fatalf("no backup expected when no file existed, got %q", backupPath)
+		}
+		restoreGeofileBackup(backupPath, dest)
+		if _, err := os.Stat(dest); !os.IsNotExist(err) {
+			t.Fatalf("downloaded file still present after rollback: %v", err)
+		}
+	})
+
 	t.Run("404 keeps old file", func(t *testing.T) {
 		ts := serve(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)

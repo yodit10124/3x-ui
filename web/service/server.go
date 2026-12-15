@@ -1686,11 +1686,17 @@ func downloadGeofile(url, destPath string) (replaced bool, backupPath string, er
 	return true, backupPath, nil
 }
 
-// restoreGeofileBackup puts the backed-up content back at destPath
-// and removes the backup. A missing backup is a no-op; a failed
-// rename is only logged.
+// restoreGeofileBackup undoes a geofile replacement: it puts the
+// backed-up content back at destPath, or removes the just-downloaded
+// file when there was no file before (backupPath == ""). Leaving a
+// first-downloaded file in place on rollback would restart Xray
+// onto the very data that just failed. A failed rename/remove is
+// only logged. Mirrors rollbackGeoFile in custom_geo.go.
 func restoreGeofileBackup(backupPath, destPath string) {
 	if backupPath == "" {
+		if err := os.Remove(destPath); err != nil && !os.IsNotExist(err) {
+			logger.Warningf("Failed to remove Geofile %s on rollback: %v", destPath, err)
+		}
 		return
 	}
 	if _, err := os.Stat(backupPath); err != nil {
