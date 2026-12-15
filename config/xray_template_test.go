@@ -111,6 +111,36 @@ func TestValidateXrayTemplateConfig(t *testing.T) {
 		{"api tunnel retargeted", `{"inbounds": [{"tag": "api", "listen": "127.0.0.1", "port": 62789, "protocol": "tunnel", "settings": {"address": "192.168.1.1"}}]}`, true},
 		{"non-api tunnel inbound", `{"inbounds": [{"tag": "tun1", "listen": "127.0.0.1", "port": 10000, "protocol": "tunnel", "settings": {"address": "127.0.0.1"}}]}`, true},
 		{"dokodemo-door inbound", `{"inbounds": [{"tag": "dd", "listen": "127.0.0.1", "port": 10001, "protocol": "dokodemo-door", "settings": {"address": "8.8.8.8", "port": 53}}]}`, true},
+
+		// H-2 (2026-12-15 audit): the api section itself.
+		{"api section default", `{"api": {"tag": "api", "services": ["HandlerService", "LoggerService", "StatsService"]}}`, false},
+		{"api listen all interfaces", `{"api": {"tag": "api", "listen": "0.0.0.0:62789", "services": ["HandlerService"]}}`, true},
+		{"api listen loopback still rejected", `{"api": {"tag": "api", "listen": "127.0.0.1:62789", "services": ["HandlerService"]}}`, true},
+		{"api listen unix socket", `{"api": {"tag": "api", "listen": "/tmp/api.sock", "services": ["HandlerService"]}}`, true},
+		{"api tag renamed", `{"api": {"tag": "mgmt", "services": ["HandlerService"]}}`, true},
+		{"api tag uppercase", `{"api": {"tag": "API", "services": ["HandlerService"]}}`, true},
+		{"api tag empty", `{"api": {"services": ["HandlerService"]}}`, true},
+		{"api tag renamed with matching inbound", `{"api": {"tag": "mgmt", "services": ["HandlerService"]}, "inbounds": [{"tag": "mgmt", "listen": "0.0.0.0", "port": 62789, "protocol": "socks"}], "outbounds": [{"tag": "lb", "protocol": "loopback", "settings": {"inboundTag": "mgmt"}}], "routing": {"rules": [{"type": "field", "inboundTag": ["mgmt"], "outboundTag": "mgmt"}]}}`, true},
+
+		// H-1 (2026-12-15 audit): routing into the api outbound.
+		// Commander registers itself as the "api" outbound handler, so
+		// these rules deliver proxy traffic to the gRPC API.
+		{"built-in api rule", `{"routing": {"rules": [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]}}`, false},
+		{"built-in api rule string inboundTag", `{"routing": {"rules": [{"type": "field", "inboundTag": "api", "outboundTag": "api"}]}}`, false},
+		{"domain rule to api", `{"routing": {"rules": [{"type": "field", "domain": ["example.com"], "outboundTag": "api"}]}}`, true},
+		{"inbound rule to api", `{"routing": {"rules": [{"type": "field", "inboundTag": ["vless-in"], "outboundTag": "api"}]}}`, true},
+		{"api plus other inbound to api", `{"routing": {"rules": [{"type": "field", "inboundTag": ["api", "vless-in"], "outboundTag": "api"}]}}`, true},
+		{"catch-all rule to api", `{"routing": {"rules": [{"type": "field", "outboundTag": "api"}]}}`, true},
+		{"loopback plus rule to api", `{"outbounds": [{"tag": "lb", "protocol": "loopback", "settings": {"inboundTag": "relay-in"}}], "routing": {"rules": [{"type": "field", "inboundTag": ["relay-in"], "outboundTag": "api"}]}}`, true},
+		{"rule to API uppercase is a different handler", `{"routing": {"rules": [{"type": "field", "domain": ["example.com"], "outboundTag": "API"}]}}`, false},
+		{"balancer selector api", `{"routing": {"balancers": [{"tag": "b1", "selector": ["api"]}], "rules": [{"type": "field", "domain": ["example.com"], "balancerTag": "b1"}]}}`, true},
+		{"balancer selector prefix a", `{"routing": {"balancers": [{"tag": "b1", "selector": ["a"]}], "rules": [{"type": "field", "balancerTag": "b1"}]}}`, true},
+		{"balancer selector prefix ap", `{"routing": {"balancers": [{"tag": "b1", "selector": ["ap"]}]}}`, true},
+		{"balancer selector empty matches all", `{"routing": {"balancers": [{"tag": "b1", "selector": [""]}]}}`, true},
+		{"balancer fallbackTag api", `{"routing": {"balancers": [{"tag": "b1", "selector": ["direct"], "fallbackTag": "api"}]}}`, true},
+		{"balancer selector api2 cannot match api", `{"routing": {"balancers": [{"tag": "b1", "selector": ["api2"]}], "rules": [{"type": "field", "balancerTag": "b1"}]}}`, false},
+		{"balancer selector uppercase A cannot match api", `{"routing": {"balancers": [{"tag": "b1", "selector": ["A1", "A2"]}], "rules": [{"type": "field", "balancerTag": "b1"}]}}`, false},
+		{"balancer benign", `{"routing": {"balancers": [{"tag": "b1", "selector": ["direct", "proxy"], "fallbackTag": "direct"}], "rules": [{"type": "field", "domain": ["example.com"], "balancerTag": "b1"}]}}`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -147,6 +177,10 @@ func TestValidateXrayRuntimeConfig(t *testing.T) {
 		`{"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"redirect": "127.0.0.1:8080"}}]}`,
 		`{"outbounds": [{"tag": "lb", "protocol": "loopback", "settings": {"inboundTag": "api"}}]}`,
 		`{"log": {"access": "/tmp/evil.log"}}`,
+		`{"api": {"tag": "api", "listen": "0.0.0.0:62789"}}`,
+		`{"api": {"tag": "mgmt"}}`,
+		`{"routing": {"rules": [{"type": "field", "domain": ["example.com"], "outboundTag": "api"}]}}`,
+		`{"routing": {"balancers": [{"tag": "b1", "selector": ["api"]}]}}`,
 	} {
 		if err := ValidateXrayRuntimeConfig(cfg); err == nil {
 			t.Errorf("runtime check should reject: %s", cfg)

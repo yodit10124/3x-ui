@@ -31,10 +31,21 @@ import (
 //     re-dispatch unauthenticated proxy traffic straight into the
 //     unauthenticated Xray gRPC API (HandlerService), bypassing the
 //     geoip:private rule and the per-start ephemeral API port.
+//   - the api section itself: api.tag must be exactly "api" (the panel
+//     hardcodes that tag everywhere, and a renamed tag slips past every
+//     check above), and api.listen must be empty (Commander would bind
+//     the unauthenticated gRPC API directly on that address, no inbound
+//     involved).
 //   - metrics.listen must be loopback or empty.
 //   - a non-empty reverse section (bridges/portals) is rejected.
 //   - routing: any rule matching geoip:private (in "ip" or "source") whose
 //     outboundTag is not "blocked" is rejected.
+//   - routing: no rule may send traffic to outboundTag "api" — Commander
+//     registers itself as the outbound handler for that tag, so such a
+//     rule hands proxy traffic to the gRPC API just like loopback -> api
+//     does. The only exception is the built-in rule matching exactly
+//     inboundTag ["api"]. Balancers are checked the same way: a selector
+//     that prefix-matches "api", or fallbackTag "api", is rejected.
 //
 // Deliberately NOT checked here: whether a routing section that never
 // mentions geoip:private is missing the default geoip:private -> blocked
@@ -72,6 +83,13 @@ type xrayTemplateCheck struct {
 		Access string `json:"access"`
 		Error  string `json:"error"`
 	} `json:"log"`
+	// Pointer so an absent api section (no Commander at all) is
+	// distinguishable from a present one with a renamed tag or a
+	// listen address.
+	API *struct {
+		Tag    string `json:"tag"`
+		Listen string `json:"listen"`
+	} `json:"api"`
 	Inbounds []struct {
 		Tag      string          `json:"tag"`
 		Listen   string          `json:"listen"`
@@ -87,9 +105,15 @@ type xrayTemplateCheck struct {
 		Rules []struct {
 			OutboundTag string          `json:"outboundTag"`
 			BalancerTag string          `json:"balancerTag"`
+			InboundTag  json.RawMessage `json:"inboundTag"`
 			IP          json.RawMessage `json:"ip"`
 			Source      json.RawMessage `json:"source"`
 		} `json:"rules"`
+		Balancers []struct {
+			Tag         string   `json:"tag"`
+			Selector    []string `json:"selector"`
+			FallbackTag string   `json:"fallbackTag"`
+		} `json:"balancers"`
 	} `json:"routing"`
 	Metrics struct {
 		Listen string `json:"listen"`
@@ -266,6 +290,26 @@ func isPrivateAddr(addr netip.Addr) bool {
 	return false
 }
 
+// ruleMatchesOnlyAPIInbound reports whether a routing rule's inboundTag
+// is exactly ["api"] — the built-in rule that carries the panel's own
+// gRPC traffic from the api inbound to Commander. The field is normally
+// a []string; a single string is accepted too. Anything else (absent,
+// extra tags, unparseable) is not the built-in rule.
+func ruleMatchesOnlyAPIInbound(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil {
+		return len(list) == 1 && list[0] == "api"
+	}
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		return single == "api"
+	}
+	return false
+}
+
 func validateXrayConfig(raw string, checkInboundProtocols bool) error {
 	var cfg xrayTemplateCheck
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
@@ -275,6 +319,25 @@ func validateXrayConfig(raw string, checkInboundProtocols bool) error {
 	// H1: log paths must stay inside the panel log folder.
 	if err := ValidateXrayLogPaths(cfg.Log.Access, cfg.Log.Error); err != nil {
 		return err
+	}
+
+	// H-2 (2026-12-15 audit): the api section itself was never checked.
+	// Commander registers itself as the outbound handler for api.tag and,
+	// when api.listen is set, binds the unauthenticated gRPC API directly
+	// on that address without any inbound. A renamed tag also slips past
+	// every check below that hardcodes "api" (api inbound listen, loopback
+	// target, stats routing), while the panel's own API client keeps
+	// using "api" — so a rename only breaks stats and opens the bypass.
+	// Require the exact tag the panel hardcodes, and no listen address:
+	// the panel reaches Commander through the loopback api inbound only.
+	// An absent api section means no Commander at all and stays allowed.
+	if cfg.API != nil {
+		if cfg.API.Tag != "api" {
+			return fmt.Errorf("xray api tag must be \"api\", got %q", cfg.API.Tag)
+		}
+		if strings.TrimSpace(cfg.API.Listen) != "" {
+			return fmt.Errorf("xray api must not set listen (got %q); the panel reaches the api through the loopback api inbound", cfg.API.Listen)
+		}
 	}
 
 	// H-3: the api inbound exposes an unauthenticated gRPC API. It must
@@ -372,6 +435,29 @@ func validateXrayConfig(raw string, checkInboundProtocols bool) error {
 		return fmt.Errorf("xray template must not contain a reverse section")
 	}
 
+	// H-1 (2026-12-15 audit): Commander registers itself as the outbound
+	// handler for the api tag (replacing any template outbound with that
+	// tag), so routing traffic to outboundTag "api" delivers it to the
+	// unauthenticated gRPC API — the same hole the loopback check above
+	// closes, reached through plain routing instead. Balancers reach it
+	// too: Xray's balancer Select prefix-matches selectors against every
+	// registered handler tag, Commander included, and fallbackTag is a
+	// direct tag reference. Tag matching in Xray is exact and
+	// case-sensitive, and the api tag is pinned to "api" above, so these
+	// checks compare exactly: a selector is dangerous iff it is a prefix
+	// of "api" (including ""), which leaves selectors like "A" or "api2"
+	// — they cannot match the "api" handler — alone.
+	for _, balancer := range cfg.Routing.Balancers {
+		if balancer.FallbackTag == "api" {
+			return fmt.Errorf("xray balancer %q must not use the api outbound as fallbackTag", balancer.Tag)
+		}
+		for _, selector := range balancer.Selector {
+			if strings.HasPrefix("api", selector) {
+				return fmt.Errorf("xray balancer %q selector %q can select the api outbound", balancer.Tag, selector)
+			}
+		}
+	}
+
 	// H-7: routing must keep geoip:private traffic blocked. Only the
 	// positively identifiable case is rejected: a rule that matches
 	// geoip:private but routes it somewhere other than "blocked".
@@ -384,6 +470,13 @@ func validateXrayConfig(raw string, checkInboundProtocols bool) error {
 	// direct balancer. Any balancerTag on a private-matching rule is
 	// rejected outright.
 	for i, rule := range cfg.Routing.Rules {
+		// H-1: only the built-in rule (exactly inboundTag ["api"]) may
+		// route to the api outbound; that traffic originates from the
+		// loopback api inbound itself. Any other rule selecting user
+		// traffic into Commander is rejected, whatever else it matches.
+		if rule.OutboundTag == "api" && !ruleMatchesOnlyAPIInbound(rule.InboundTag) {
+			return fmt.Errorf("xray routing rule %d sends traffic to the api outbound; only the built-in api inbound rule may do that", i)
+		}
 		if !containsGeoIPPrivate(rule.IP) && !containsGeoIPPrivate(rule.Source) {
 			continue
 		}
