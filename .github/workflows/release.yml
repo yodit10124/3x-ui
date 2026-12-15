@@ -103,10 +103,10 @@ jobs:
           [ -z "$TARBALL_URL" ] && { echo "Failed to locate Bootlin musl toolchain for arch=$BOOTLIN_ARCH" >&2; exit 1; }
           echo "Downloading: $TARBALL_URL"
           cd /tmp
-          curl -fL -sS -o "$(basename "$TARBALL_URL")" "$TARBALL_BASE/$TARBALL_URL"
+          curl -fL -sS --retry 3 --retry-delay 5 -o "$(basename "$TARBALL_URL")" "$TARBALL_BASE/$TARBALL_URL"
           # Bootlin publishes a .sha256 next to each toolchain tarball;
           # verify before executing anything from it (audit M-5).
-          curl -fL -sS -o "$(basename "$TARBALL_URL" .tar.xz).sha256" "$TARBALL_BASE/$(basename "$TARBALL_URL" .tar.xz).sha256"
+          curl -fL -sS --retry 3 --retry-delay 5 -o "$(basename "$TARBALL_URL" .tar.xz).sha256" "$TARBALL_BASE/$(basename "$TARBALL_URL" .tar.xz).sha256"
           sha256sum -c "$(basename "$TARBALL_URL" .tar.xz).sha256"
           tar -xf "$(basename "$TARBALL_URL")"
           TOOLCHAIN_DIR=$(find . -maxdepth 1 -type d -name "${BOOTLIN_ARCH}--musl--stable-*" | head -n1)
@@ -133,7 +133,7 @@ jobs:
           # trusted, the filename inside is ignored).
           verify_sha256() {
             local file="$1" sum_url="$2" expected
-            expected=$(curl -fsSL "$sum_url" | awk 'NR==1 {print $1}')
+            expected=$(curl -fsSL --retry 3 --retry-delay 5 "$sum_url" | awk 'NR==1 {print $1}')
             if ! echo "$expected" | grep -qE '^[0-9a-fA-F]{64}$'; then
               echo "Failed to fetch a valid SHA256 for $file from $sum_url" >&2
               exit 1
@@ -147,7 +147,7 @@ jobs:
           # way the zip is verified against the official .dgst published
           # with that release before it is unpacked (audit M-5), the same
           # check the panel applies to runtime Xray updates.
-          XRAY_VERSION=$(curl -sL "https://api.github.com/repos/XTLS/Xray-core/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+          XRAY_VERSION=$(curl -fsSI "https://github.com/XTLS/Xray-core/releases/latest" | sed -n 's#^[Ll]ocation:.*/tag/##p' | tr -d '\r' | head -n1)
           if [ -z "$XRAY_VERSION" ]; then
             echo "Warning: could not fetch latest Xray-core version, falling back to v26.4.25"
             XRAY_VERSION="v26.4.25"
@@ -163,7 +163,7 @@ jobs:
             armv5) XRAY_ZIP="Xray-linux-arm32-v5.zip" ;;
             s390x) XRAY_ZIP="Xray-linux-s390x.zip" ;;
           esac
-          wget -q "${Xray_URL}${XRAY_ZIP}"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$XRAY_ZIP" "${Xray_URL}${XRAY_ZIP}"
           # .dgst lines look like "SHA2-256= <hash>".
           XRAY_SHA256=$(curl -fsSL "${Xray_URL}${XRAY_ZIP}.dgst" | sed -n 's/^SHA2-256=[[:space:]]*//p' | head -n1)
           if ! echo "$XRAY_SHA256" | grep -qE '^[0-9a-fA-F]{64}$'; then
@@ -179,7 +179,7 @@ jobs:
           # the build instead of shipping (audit M-5).
           download_geo() {
             local url="$1" dest="$2"
-            wget -q -O "$dest" "$url"
+            curl -fsSL --retry 3 --retry-delay 5 -o "$dest" "$url"
             verify_sha256 "$dest" "${url}.sha256sum"
           }
           download_geo https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat geoip.dat
@@ -269,7 +269,7 @@ jobs:
           # Verify a downloaded file against a checksum published next
           # to it ("<hash>  <file>" format; only the hash is trusted).
           function Verify-Sha256($File, $SumUrl) {
-            Invoke-WebRequest -Uri $SumUrl -OutFile "$File.sha256sum"
+            Invoke-WebRequest -Uri $SumUrl -OutFile "$File.sha256sum" -MaximumRetryCount 3 -RetryIntervalSec 5
             $expected = ((Get-Content "$File.sha256sum" -Raw) -split '\s+')[0]
             Remove-Item "$File.sha256sum"
             if ($expected -notmatch '^[0-9a-fA-F]{64}$') { throw "No valid SHA256 for $File from $SumUrl" }
@@ -278,7 +278,7 @@ jobs:
             Write-Host "$File`: OK"
           }
           function Download-Geo($Url, $Dest) {
-            Invoke-WebRequest -Uri $Url -OutFile $Dest
+            Invoke-WebRequest -Uri $Url -OutFile $Dest -MaximumRetryCount 3 -RetryIntervalSec 5
             Verify-Sha256 $Dest "$Url.sha256sum"
           }
 
@@ -298,8 +298,8 @@ jobs:
           }
           Write-Host "Using Xray-core $XRAY_VERSION"
           $Xray_URL = "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/"
-          Invoke-WebRequest -Uri "${Xray_URL}Xray-windows-64.zip" -OutFile "Xray-windows-64.zip"
-          Invoke-WebRequest -Uri "${Xray_URL}Xray-windows-64.zip.dgst" -OutFile "Xray-windows-64.zip.dgst"
+          Invoke-WebRequest -Uri "${Xray_URL}Xray-windows-64.zip" -OutFile "Xray-windows-64.zip" -MaximumRetryCount 3 -RetryIntervalSec 5
+          Invoke-WebRequest -Uri "${Xray_URL}Xray-windows-64.zip.dgst" -OutFile "Xray-windows-64.zip.dgst" -MaximumRetryCount 3 -RetryIntervalSec 5
           $dgst = Get-Content "Xray-windows-64.zip.dgst" -Raw
           $expected = [regex]::Match($dgst, '(?m)^SHA2-256=\s*([0-9a-fA-F]{64})').Groups[1].Value
           if (-not $expected) { throw "No SHA2-256 entry in Xray-windows-64.zip.dgst; refusing unverified Xray zip" }
