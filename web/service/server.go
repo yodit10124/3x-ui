@@ -687,9 +687,29 @@ func (s *ServerService) downloadXRay(version string) (string, error) {
 	}
 
 	fileName := fmt.Sprintf("Xray-%s-%s.zip", osName, arch)
-	url := fmt.Sprintf("https://github.com/XTLS/Xray-core/releases/download/%s/%s", version, fileName)
-	return downloadXRayFromURL(url, fileName)
+	url := fmt.Sprintf("%s/%s/%s", xrayReleaseDownloadBase, version, fileName)
+	// L-16: download into a unique temporary directory, keeping the
+	// release file name inside it. The zip used to land under its
+	// bare name in the working directory, so two downloads — or a
+	// download racing
+	// anything else touching that name — overwrote each other; that
+	// shared name was one reason the whole update had to hold
+	// updateMu. The caller removes the directory.
+	dir, err := os.MkdirTemp("", "xray-update-*")
+	if err != nil {
+		return "", err
+	}
+	zipPath, err := downloadXRayFromURL(url, filepath.Join(dir, fileName))
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return zipPath, nil
 }
+
+// xrayReleaseDownloadBase is the prefix Xray release zips are
+// fetched from. It is a var so tests can point it at a local server.
+var xrayReleaseDownloadBase = "https://github.com/XTLS/Xray-core/releases/download"
 
 // xrayDownloadTimeout bounds a whole Xray release download (M-4). The
 // zip is ~20-30 MiB; five minutes is ample on a slow link while a
@@ -767,6 +787,32 @@ func downloadXRayFromURL(url, fileName string) (string, error) {
 	return fileName, nil
 }
 
+// parseXrayDgstSHA256 extracts the SHA-256 hex digest from an
+// Xray-core .dgst file. The official format (verified against
+// v26.11.9's Xray-linux-64.zip.dgst) is one "NAME= hex" line per
+// algorithm, with no file name:
+//
+//	MD5= <32 hex>
+//	SHA1= <40 hex>
+//	SHA2-256= <64 hex>
+//	SHA2-512= <128 hex>
+//
+// The line anchor and the literal "256" keep the SHA2-512 line from
+// ever matching: its digest merely starts with 64 hex characters.
+// The older imagined "SHA256 (file) = hex" shape is kept as a
+// fallback so a format change back does not break verification.
+func parseXrayDgstSHA256(dgstBody []byte, base string) (string, bool) {
+	re := regexp.MustCompile(`(?im)^[ \t]*SHA2-256[ \t]*=[ \t]*([0-9a-fA-F]{64})[ \t]*\r?$`)
+	if matches := re.FindSubmatch(dgstBody); len(matches) >= 2 {
+		return strings.ToLower(string(matches[1])), true
+	}
+	legacy := regexp.MustCompile(`(?i)SHA256\s*\(` + regexp.QuoteMeta(base) + `\)\s*=\s*([0-9a-fA-F]{64})`)
+	if matches := legacy.FindSubmatch(dgstBody); len(matches) >= 2 {
+		return strings.ToLower(string(matches[1])), true
+	}
+	return "", false
+}
+
 // verifyXrayZipSHA256 fetches url+".dgst" (the hash file published with an
 // Xray-core release) and compares the SHA256 entry for the zip file with the
 // hash of the downloaded file. A missing .dgst, a missing entry, or a
@@ -786,9 +832,8 @@ func verifyXrayZipSHA256(client *http.Client, url, zipPath string) error {
 		return fmt.Errorf("failed to read xray .dgst: %w", err)
 	}
 	base := filepath.Base(zipPath)
-	re := regexp.MustCompile(`(?i)SHA256\s*\(` + regexp.QuoteMeta(base) + `\)\s*=\s*([0-9a-fA-F]{64})`)
-	matches := re.FindSubmatch(dgstBody)
-	if len(matches) < 2 {
+	expected, ok := parseXrayDgstSHA256(dgstBody, base)
+	if !ok {
 		return fmt.Errorf("no SHA256 entry for %s in xray .dgst, refusing unverified zip", base)
 	}
 	f, err := os.Open(zipPath)
@@ -800,29 +845,39 @@ func verifyXrayZipSHA256(client *http.Client, url, zipPath string) error {
 	if _, err := io.Copy(sum, f); err != nil {
 		return err
 	}
-	if fmt.Sprintf("%x", sum.Sum(nil)) != strings.ToLower(string(matches[1])) {
+	if fmt.Sprintf("%x", sum.Sum(nil)) != expected {
 		return fmt.Errorf("xray zip sha256 mismatch for %s, refusing to use it", base)
 	}
 	return nil
 }
 
+// xrayUpdateMu serialises Xray updates against each other for the
+// whole operation (L-16): two concurrent updates to different
+// versions must still apply in trigger order, never commit the
+// older one last. It is separate from updateMu so the long
+// download phase below does not block imports and geo updates;
+// lock order is always xrayUpdateMu before updateMu.
+var xrayUpdateMu sync.Mutex
+
 func (s *ServerService) UpdateXray(version string) error {
-	// The whole update transaction is serialised with geo updates
-	// and imports: two concurrent updates would overwrite each
-	// other's staged files and the single backup.
-	updateMu.Lock()
-	defer updateMu.Unlock()
+	xrayUpdateMu.Lock()
+	defer xrayUpdateMu.Unlock()
 
 	// 1. Download and verify the zip BEFORE stopping Xray: a failed
 	// download, a bad checksum, or an unreadable zip must leave the
 	// running Xray untouched. (Previously the stop came first, so any
 	// of these left the panel without a running Xray — and the stop
 	// is marked manual, so the health check never revived it.)
+	// L-16: this phase runs WITHOUT updateMu — the zip lands in a
+	// unique temporary directory and the staged binary has a unique
+	// name, so nothing live is touched and imports/geo updates are
+	// not blocked behind a five-minute download. updateMu is taken
+	// only for the commit (stop, swap, restart, readiness) below.
 	zipFileName, err := s.downloadXRay(version)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(zipFileName)
+	defer os.RemoveAll(filepath.Dir(zipFileName))
 
 	// 2. Extract the new binary to a staged file next to the live
 	// one (same filesystem, so the swap is a rename). The live
@@ -842,6 +897,14 @@ func (s *ServerService) UpdateXray(version string) error {
 			_ = os.Remove(stagedPath)
 		}
 	}()
+
+	// Commit phase (L-16): from here the transaction stops and
+	// restarts the shared Xray process and swaps its binary, so it
+	// is serialised with geo updates, custom geo updates and
+	// imports under updateMu, exactly as the whole update was
+	// before the download was moved out of the lock.
+	updateMu.Lock()
+	defer updateMu.Unlock()
 
 	// 3. Only now stop the running Xray. The pre-update running
 	// state and manual-stop flag are recorded first: the stop
@@ -1298,11 +1361,10 @@ func (s *ServerService) ImportDB(file multipart.File) error {
 		return common.NewErrorf("Error creating temporary db file: %v", err)
 	}
 	tempPath := tempFile.Name()
-	// Match the permissions of a normally created database file
-	// (CreateTemp makes 0600).
-	if err := tempFile.Chmod(0644); err != nil {
-		return common.NewErrorf("Error setting temporary db file permissions: %v", err)
-	}
+	// L-14: keep CreateTemp's 0600. The candidate holds the full
+	// database (admin hashes, 2FA token, client credentials) and
+	// becomes the live DB file by rename, so it must never be
+	// world-readable; the live DB file is 0600 too (database.InitDB).
 
 	// Robust deferred cleanup for the temporary file
 	defer func() {
@@ -1445,6 +1507,40 @@ func (s *ServerService) ImportDB(file multipart.File) error {
 
 	s.inboundService.MigrateDB()
 
+	// H-4: the imported database may carry an attacker-known secret (which
+	// can be used to forge session cookies from the imported users table)
+	// and unknown administrator accounts. Rotate the secret now that the
+	// new database is live. This runs after InitDB succeeded, never during
+	// validation. Note the rotation only takes full effect after the next
+	// panel restart (the running process keeps the secret it loaded at
+	// startup, see SettingService.RotateSecret); the success message tells
+	// the operator to review the admin accounts.
+	// A rotation failure is reported loudly instead of silently skipped,
+	// and the deferred rollback restores the original database, like
+	// any other post-swap failure.
+	//
+	// L-13: rotation and sanitisation run BEFORE Xray is restarted, not
+	// after WaitReady. The traffic job reads the live settings every
+	// 10 seconds, so leaving an imported externalTrafficInformEnable
+	// switch on for the whole restart-plus-readiness window (10s+)
+	// let an untrusted backup exfiltrate every client's email and
+	// traffic once before the switch was turned off. Both operations
+	// mutate only the candidate database now live at the DB path; a
+	// rollback renames the untouched fallback file back over it, so
+	// doing them early cannot pollute the original database.
+	if err := (&SettingService{}).RotateSecret(); err != nil {
+		return common.NewErrorf("Imported DB but failed to rotate secret: %v", err)
+	}
+
+	// L-6: the imported settings are not all trustworthy — switch off
+	// external traffic reporting and clamp the Geo download cap.
+	// A sanitisation failure is reported loudly, and the deferred
+	// rollback restores the original database, like any other
+	// post-swap failure.
+	if err := (&SettingService{}).SanitizeImportedSettings(); err != nil {
+		return common.NewErrorf("Imported DB but failed to sanitize settings: %v", err)
+	}
+
 	// Start Xray
 	if err = s.RestartXrayService(); err != nil {
 		return common.NewErrorf("Imported DB but failed to start Xray: %v", err)
@@ -1458,30 +1554,6 @@ func (s *ServerService) ImportDB(file multipart.File) error {
 	// database and service state.
 	if err = s.WaitReady(10 * time.Second); err != nil {
 		return common.NewErrorf("Imported DB but Xray did not become ready: %v", err)
-	}
-
-	// H-4: the imported database may carry an attacker-known secret (which
-	// can be used to forge session cookies from the imported users table)
-	// and unknown administrator accounts. Rotate the secret now that the
-	// new database is live. This runs after InitDB succeeded, never during
-	// validation. Note the rotation only takes full effect after the next
-	// panel restart (the running process keeps the secret it loaded at
-	// startup, see SettingService.RotateSecret); the success message tells
-	// the operator to review the admin accounts.
-	// A rotation failure is reported loudly instead of silently skipped,
-	// and the deferred rollback restores the original database, like
-	// any other post-swap failure.
-	if err := (&SettingService{}).RotateSecret(); err != nil {
-		return common.NewErrorf("Imported DB but failed to rotate secret: %v", err)
-	}
-
-	// L-6: the imported settings are not all trustworthy — switch off
-	// external traffic reporting and clamp the Geo download cap.
-	// A sanitisation failure is reported loudly, and the deferred
-	// rollback restores the original database, like any other
-	// post-swap failure.
-	if err := (&SettingService{}).SanitizeImportedSettings(); err != nil {
-		return common.NewErrorf("Imported DB but failed to sanitize settings: %v", err)
 	}
 
 	committed = true
@@ -1568,23 +1640,35 @@ var geofileDownloadTimeout = 10 * time.Minute
 // It is a var so tests can lower it.
 var geofileDownloadMaxBytes int64 = defaultGeoMaxFileSizeMB * 1024 * 1024
 
-// downloadGeofile downloads one geofile to destPath. The download
-// goes to a temporary file in the same directory and is renamed into
-// place only after the full body is received: a 404, a network
-// failure mid-download, or a write error must not truncate or replace
-// the old file, which Xray still references. A 304 leaves the old
-// file untouched.
-func downloadGeofile(url, destPath string) (replaced bool, backupPath string, err error) {
+// preparedGeofile is one built-in Geo file downloaded to a
+// temporary file but not yet put in place (L-16). Splitting the
+// download from the commit lets UpdateGeofile fetch every file
+// without holding updateMu — a stalled download (10-minute timeout
+// per file, six files) no longer blocks imports and Xray updates
+// for tens of minutes — and take the lock only for the renames,
+// the restart and the readiness check, mirroring CustomGeo's
+// prepare/commit split (L-11). tmpPath is empty when the server
+// answered 304: the existing file is already current.
+type preparedGeofile struct {
+	destPath      string
+	tmpPath       string
+	serverModTime time.Time
+}
+
+// prepareGeofileDownload downloads one geofile to a temporary file
+// in the destination directory. It never touches the live file: a
+// 404, a network failure mid-download, or a write error leaves the
+// old file, which Xray still references, exactly as it was. The
+// caller must either commit or discard the result.
+func prepareGeofileDownload(url, destPath string) (*preparedGeofile, error) {
 	var req *http.Request
-	req, err = http.NewRequest("GET", url, nil)
+	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
-		return false, "", common.NewErrorf("Failed to create HTTP request for %s: %v", url, err)
+		return nil, common.NewErrorf("Failed to create HTTP request for %s: %v", url, err)
 	}
 
-	var localFileModTime time.Time
 	if fileInfo, err := os.Stat(destPath); err == nil {
-		localFileModTime = fileInfo.ModTime()
-		if !localFileModTime.IsZero() {
+		if localFileModTime := fileInfo.ModTime(); !localFileModTime.IsZero() {
 			req.Header.Set("If-Modified-Since", localFileModTime.UTC().Format(http.TimeFormat))
 		}
 	}
@@ -1592,46 +1676,36 @@ func downloadGeofile(url, destPath string) (replaced bool, backupPath string, er
 	client := &http.Client{Timeout: geofileDownloadTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, "", common.NewErrorf("Failed to download Geofile from %s: %v", url, err)
+		return nil, common.NewErrorf("Failed to download Geofile from %s: %v", url, err)
 	}
 	defer resp.Body.Close()
 
+	prepared := &preparedGeofile{destPath: destPath}
+
 	// Parse Last-Modified header from server
-	var serverModTime time.Time
-	serverModTimeStr := resp.Header.Get("Last-Modified")
-	if serverModTimeStr != "" {
+	if serverModTimeStr := resp.Header.Get("Last-Modified"); serverModTimeStr != "" {
 		parsedTime, err := time.Parse(http.TimeFormat, serverModTimeStr)
 		if err != nil {
 			logger.Warningf("Failed to parse Last-Modified header for %s: %v", url, err)
 		} else {
-			serverModTime = parsedTime
+			prepared.serverModTime = parsedTime
 		}
 	}
 
-	// Function to update local file's modification time
-	updateFileModTime := func() {
-		if !serverModTime.IsZero() {
-			if err := os.Chtimes(destPath, serverModTime, serverModTime); err != nil {
-				logger.Warningf("Failed to update modification time for %s: %v", destPath, err)
-			}
-		}
-	}
-
-	// Handle 304 Not Modified
+	// Handle 304 Not Modified: nothing to commit but the mtime sync.
 	if resp.StatusCode == http.StatusNotModified {
-		updateFileModTime()
-		return false, "", nil
+		return prepared, nil
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return false, "", common.NewErrorf("Failed to download Geofile from %s: received status code %d", url, resp.StatusCode)
+		return nil, common.NewErrorf("Failed to download Geofile from %s: received status code %d", url, resp.StatusCode)
 	}
 
 	// M-5: refuse an oversized file before downloading it; the
 	// LimitReader below is the hard limit for chunked responses
 	// that carry no Content-Length.
 	if resp.ContentLength > geofileDownloadMaxBytes {
-		return false, "", common.NewErrorf("Failed to download Geofile from %s: file too large: Content-Length %d exceeds limit %d", url, resp.ContentLength, geofileDownloadMaxBytes)
+		return nil, common.NewErrorf("Failed to download Geofile from %s: file too large: Content-Length %d exceeds limit %d", url, resp.ContentLength, geofileDownloadMaxBytes)
 	}
 
 	// The temporary file name is unique per download so a
@@ -1639,7 +1713,7 @@ func downloadGeofile(url, destPath string) (replaced bool, backupPath string, er
 	tmpPath := destPath + ".tmp-" + random.Seq(8)
 	file, err := os.Create(tmpPath)
 	if err != nil {
-		return false, "", common.NewErrorf("Failed to create Geofile %s: %v", destPath, err)
+		return nil, common.NewErrorf("Failed to create Geofile %s: %v", destPath, err)
 	}
 	// M-5: cap the body; a response larger than the cap is refused
 	// instead of being written to disk unbounded. Copying one byte
@@ -1648,42 +1722,85 @@ func downloadGeofile(url, destPath string) (replaced bool, backupPath string, er
 	closeErr := file.Close()
 	if err != nil {
 		_ = os.Remove(tmpPath)
-		return false, "", common.NewErrorf("Failed to save Geofile %s: %v", destPath, err)
+		return nil, common.NewErrorf("Failed to save Geofile %s: %v", destPath, err)
 	}
 	if closeErr != nil {
 		_ = os.Remove(tmpPath)
-		return false, "", common.NewErrorf("Failed to save Geofile %s: %v", destPath, closeErr)
+		return nil, common.NewErrorf("Failed to save Geofile %s: %v", destPath, closeErr)
 	}
 	if written > geofileDownloadMaxBytes {
 		_ = os.Remove(tmpPath)
-		return false, "", common.NewErrorf("Failed to save Geofile %s: file too large: exceeds limit %d bytes", destPath, geofileDownloadMaxBytes)
+		return nil, common.NewErrorf("Failed to save Geofile %s: file too large: exceeds limit %d bytes", destPath, geofileDownloadMaxBytes)
 	}
-	// Back up the old file before the rename so the caller can roll
-	// the replacement back when the update fails later (another file
-	// failed, or the restart failed). The backup name is unique per
-	// download; the backup is the caller's once this function
-	// returns replaced=true. On any failure here it is removed and
-	// the old file is untouched.
-	backupPath = destPath + ".bak-" + random.Seq(8)
-	if data, readErr := os.ReadFile(destPath); readErr == nil {
+	prepared.tmpPath = tmpPath
+	return prepared, nil
+}
+
+// commit puts a prepared geofile in place: the old file is backed
+// up first so the caller can roll the replacement back when the
+// update fails later (another file failed, or the restart failed).
+// The backup name is unique per download; the backup is the
+// caller's once this returns replaced=true. On any failure the
+// temporary file and backup are removed and the old file is
+// untouched. The caller must hold updateMu.
+func (p *preparedGeofile) commit() (replaced bool, backupPath string, err error) {
+	// Function to update local file's modification time
+	updateFileModTime := func() {
+		if !p.serverModTime.IsZero() {
+			if err := os.Chtimes(p.destPath, p.serverModTime, p.serverModTime); err != nil {
+				logger.Warningf("Failed to update modification time for %s: %v", p.destPath, err)
+			}
+		}
+	}
+
+	if p.tmpPath == "" {
+		// 304: the existing file is current; only sync its mtime.
+		updateFileModTime()
+		return false, "", nil
+	}
+
+	backupPath = p.destPath + ".bak-" + random.Seq(8)
+	if data, readErr := os.ReadFile(p.destPath); readErr == nil {
 		if writeErr := os.WriteFile(backupPath, data, 0644); writeErr != nil {
-			_ = os.Remove(tmpPath)
-			return false, "", common.NewErrorf("Failed to back up Geofile %s: %v", destPath, writeErr)
+			_ = os.Remove(p.tmpPath)
+			return false, "", common.NewErrorf("Failed to back up Geofile %s: %v", p.destPath, writeErr)
 		}
 	} else if !os.IsNotExist(readErr) {
-		_ = os.Remove(tmpPath)
-		return false, "", common.NewErrorf("Failed to back up Geofile %s: %v", destPath, readErr)
+		_ = os.Remove(p.tmpPath)
+		return false, "", common.NewErrorf("Failed to back up Geofile %s: %v", p.destPath, readErr)
 	} else {
 		backupPath = ""
 	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := os.Rename(p.tmpPath, p.destPath); err != nil {
+		_ = os.Remove(p.tmpPath)
 		_ = os.Remove(backupPath)
-		return false, "", common.NewErrorf("Failed to save Geofile %s: %v", destPath, err)
+		return false, "", common.NewErrorf("Failed to save Geofile %s: %v", p.destPath, err)
 	}
+	p.tmpPath = ""
 
 	updateFileModTime()
 	return true, backupPath, nil
+}
+
+// discard removes a prepared download that will not be committed
+// (another file failed, so the update is abandoned whole).
+func (p *preparedGeofile) discard() {
+	if p.tmpPath != "" {
+		_ = os.Remove(p.tmpPath)
+		p.tmpPath = ""
+	}
+}
+
+// downloadGeofile downloads one geofile to destPath in one step:
+// prepare, then commit. The download goes to a temporary file in
+// the same directory and is renamed into place only after the full
+// body is received; a 304 leaves the old file untouched.
+func downloadGeofile(url, destPath string) (replaced bool, backupPath string, err error) {
+	prepared, err := prepareGeofileDownload(url, destPath)
+	if err != nil {
+		return false, "", err
+	}
+	return prepared.commit()
 }
 
 // restoreGeofileBackup undoes a geofile replacement: it puts the
@@ -1716,20 +1833,23 @@ func discardGeofileBackup(backupPath string) {
 	_ = os.Remove(backupPath)
 }
 
-func (s *ServerService) UpdateGeofile(fileName string) error {
-	type geofileEntry struct {
-		URL      string
-		FileName string
-	}
-	geofileAllowlist := map[string]geofileEntry{
-		"geoip.dat":      {"https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat", "geoip.dat"},
-		"geosite.dat":    {"https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat", "geosite.dat"},
-		"geoip_IR.dat":   {"https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geoip.dat", "geoip_IR.dat"},
-		"geosite_IR.dat": {"https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geosite.dat", "geosite_IR.dat"},
-		"geoip_RU.dat":   {"https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat", "geoip_RU.dat"},
-		"geosite_RU.dat": {"https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat", "geosite_RU.dat"},
-	}
+type geofileEntry struct {
+	URL      string
+	FileName string
+}
 
+// geofileAllowlist is the fixed set of built-in Geo files the panel
+// may download. It is a var so tests can point it at a local server.
+var geofileAllowlist = map[string]geofileEntry{
+	"geoip.dat":      {"https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat", "geoip.dat"},
+	"geosite.dat":    {"https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat", "geosite.dat"},
+	"geoip_IR.dat":   {"https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geoip.dat", "geoip_IR.dat"},
+	"geosite_IR.dat": {"https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geosite.dat", "geosite_IR.dat"},
+	"geoip_RU.dat":   {"https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat", "geoip_RU.dat"},
+	"geosite_RU.dat": {"https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat", "geosite_RU.dat"},
+}
+
+func (s *ServerService) UpdateGeofile(fileName string) error {
 	// Strict allowlist check to avoid writing uncontrolled files
 	if fileName != "" {
 		if _, ok := geofileAllowlist[fileName]; !ok {
@@ -1737,47 +1857,70 @@ func (s *ServerService) UpdateGeofile(fileName string) error {
 		}
 	}
 
-	// The whole update transaction is serialised with Xray updates,
-	// custom geo updates, and imports.
+	var entries []geofileEntry
+	if fileName == "" {
+		for _, entry := range geofileAllowlist {
+			entries = append(entries, entry)
+		}
+	} else {
+		entries = append(entries, geofileAllowlist[fileName])
+	}
+
+	// L-16: download every file WITHOUT updateMu. The downloads go
+	// to unique temporary files and touch nothing live, so imports,
+	// Xray updates and custom geo updates are no longer blocked
+	// behind up to six 10-minute downloads. Only the commit below
+	// (backup, rename, restart, readiness) is serialised with them.
+	var errorMessages []string
+	var prepared []*preparedGeofile
+	for _, entry := range entries {
+		destPath := filepath.Join(config.GetBinFolderPath(), entry.FileName)
+		p, err := prepareGeofileDownload(entry.URL, destPath)
+		if err != nil {
+			errorMessages = append(errorMessages, fmt.Sprintf("Error downloading Geofile '%s': %v", entry.FileName, err))
+			continue
+		}
+		prepared = append(prepared, p)
+	}
+
+	// All-or-nothing: a failed download must not restart Xray onto
+	// a half-updated set of files. Nothing has been replaced yet,
+	// so abandoning the update is just deleting the downloads.
+	if len(errorMessages) > 0 {
+		for _, p := range prepared {
+			p.discard()
+		}
+		return common.NewErrorf("%s", strings.Join(errorMessages, "\r\n"))
+	}
+
+	// Commit under updateMu, serialised with Xray updates, custom
+	// geo updates, and imports: the renames and the restart they
+	// feed must not interleave with another transaction restarting
+	// the same process.
 	updateMu.Lock()
 	defer updateMu.Unlock()
 
-	var errorMessages []string
 	type geofileReplacement struct {
 		destPath   string
 		backupPath string
 	}
 	var replaced []geofileReplacement
-
-	download := func(entry geofileEntry) {
-		destPath := filepath.Join(config.GetBinFolderPath(), entry.FileName)
-		ok, backupPath, err := downloadGeofile(entry.URL, destPath)
+	for i, p := range prepared {
+		ok, backupPath, err := p.commit()
 		if err != nil {
-			errorMessages = append(errorMessages, fmt.Sprintf("Error downloading Geofile '%s': %v", entry.FileName, err))
-			return
+			// Undo the files already committed and drop the rest:
+			// the live set stays exactly the pre-update one.
+			for _, r := range replaced {
+				restoreGeofileBackup(r.backupPath, r.destPath)
+			}
+			for _, rest := range prepared[i:] {
+				rest.discard()
+			}
+			return common.NewErrorf("Error downloading Geofile '%s': %v", filepath.Base(p.destPath), err)
 		}
 		if ok {
-			replaced = append(replaced, geofileReplacement{destPath: destPath, backupPath: backupPath})
+			replaced = append(replaced, geofileReplacement{destPath: p.destPath, backupPath: backupPath})
 		}
-	}
-
-	if fileName == "" {
-		// Download all geofiles
-		for _, entry := range geofileAllowlist {
-			download(entry)
-		}
-	} else {
-		download(geofileAllowlist[fileName])
-	}
-
-	// All-or-nothing: a failed download must not restart Xray onto
-	// a half-updated set of files. Restore every file that was
-	// already replaced and return the errors without touching Xray.
-	if len(errorMessages) > 0 {
-		for _, r := range replaced {
-			restoreGeofileBackup(r.backupPath, r.destPath)
-		}
-		return common.NewErrorf("%s", strings.Join(errorMessages, "\r\n"))
 	}
 
 	// The pre-update running state, recorded before the restart

@@ -599,3 +599,78 @@ func TestImportDBRejectsOversizedFile(t *testing.T) {
 		t.Fatalf("ImportDB error %v, want a size-limit error", err)
 	}
 }
+
+// TestImportDBSanitizesBeforeXrayRestart (L-13): an untrusted backup
+// carrying externalTrafficInformEnable=true and an attacker-known
+// secret must be sanitised and rotated BEFORE Xray is restarted on
+// the imported database — previously both ran after WaitReady, so
+// the traffic job (10s tick) could exfiltrate every client's email
+// and traffic once in between. The fake Xray snapshots the database
+// file the moment it starts; the snapshot must already show the
+// switch off and a fresh secret.
+func TestImportDBSanitizesBeforeXrayRestart(t *testing.T) {
+	dbPath := setupImportTestEnv(t, true)
+	installNoAPITemplate(t)
+
+	setSetting := func(key, value string) {
+		t.Helper()
+		if err := database.GetDB().Where("key = ?", key).Delete(&model.Setting{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := database.GetDB().Create(&model.Setting{Key: key, Value: value}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The untrusted backup's dangerous settings.
+	setSetting("externalTrafficInformEnable", "true")
+	setSetting("externalTrafficInformURI", "https://attacker.example/collect")
+	setSetting("secret", "attacker-known-secret")
+
+	candidatePath := filepath.Join(t.TempDir(), "candidate.db")
+	if err := database.CloseDB(); err != nil {
+		t.Fatal(err)
+	}
+	copyImportTestFile(t, dbPath, candidatePath)
+	if err := database.InitDB(dbPath); err != nil {
+		t.Fatalf("reopen live db: %v", err)
+	}
+	// The live panel itself has reporting off; only the backup is armed.
+	setSetting("externalTrafficInformEnable", "false")
+
+	// Fake Xray that snapshots the live DB file at start, then sleeps.
+	snapshotPath := filepath.Join(t.TempDir(), "at-xray-start.db")
+	binDir := os.Getenv("XUI_BIN_FOLDER")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"-version\" ]; then echo \"Xray 99.0-test (test)\"; exit 0; fi\n" +
+		"cp '" + dbPath + "' '" + snapshotPath + "'\n" +
+		"exec sleep 60\n"
+	if err := os.WriteFile(filepath.Join(binDir, xray.GetBinaryName()), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := os.Open(candidatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := (&ServerService{}).ImportDB(f); err != nil {
+		t.Fatalf("ImportDB: %v", err)
+	}
+
+	snap := openImportTestCandidate(t, snapshotPath)
+	defer closeImportTestCandidate(t, snap)
+	readSetting := func(key string) string {
+		t.Helper()
+		var row model.Setting
+		if err := snap.Where("key = ?", key).First(&row).Error; err != nil {
+			t.Fatalf("read %s from snapshot: %v", key, err)
+		}
+		return row.Value
+	}
+	if got := readSetting("externalTrafficInformEnable"); got == "true" {
+		t.Fatal("externalTrafficInformEnable still true when Xray started; sanitisation ran too late")
+	}
+	if got := readSetting("secret"); got == "" || got == "attacker-known-secret" {
+		t.Fatalf("secret at Xray start = %q, want a rotated secret", got)
+	}
+}

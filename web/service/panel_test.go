@@ -1,6 +1,11 @@
 package service
 
-import "testing"
+import (
+	"os/exec"
+	"runtime"
+	"strings"
+	"testing"
+)
 
 func TestIsNewerVersion(t *testing.T) {
 	cases := []struct {
@@ -86,4 +91,32 @@ func TestUpdateScriptURLForVersion(t *testing.T) {
 			t.Fatalf("version %q should have been rejected", bad)
 		}
 	}
+}
+
+// TestPanelUpdateClaim (L-17): only one panel update may be claimed
+// per process; a second StartUpdate while one is claimed is refused
+// before any download, and releasing the claim (the update never
+// started) makes it claimable again.
+func TestPanelUpdateClaim(t *testing.T) {
+	if !claimPanelUpdate() {
+		t.Fatal("first claim should succeed")
+	}
+	if claimPanelUpdate() {
+		t.Fatal("second claim should be refused while the first is held")
+	}
+
+	if runtime.GOOS == "linux" {
+		if _, err := exec.LookPath("bash"); err == nil {
+			err := (&PanelService{}).StartUpdate()
+			if err == nil || !strings.Contains(err.Error(), "already in progress") {
+				t.Fatalf("StartUpdate while claimed: err = %v, want already-in-progress refusal", err)
+			}
+		}
+	}
+
+	releasePanelUpdateClaim()
+	if !claimPanelUpdate() {
+		t.Fatal("claim after release should succeed")
+	}
+	releasePanelUpdateClaim()
 }

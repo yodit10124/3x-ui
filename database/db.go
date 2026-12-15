@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"net"
 	"net/url"
@@ -148,9 +147,32 @@ func isTableEmpty(tableName string) (bool, error) {
 // InitDB sets up the database connection, migrates models, and runs seeders.
 func InitDB(dbPath string) error {
 	dir := path.Dir(dbPath)
-	err := os.MkdirAll(dir, fs.ModePerm)
-	if err != nil {
+	// L-14: the database holds the admin password hash, the 2FA token
+	// and every client credential, so its directory and file are
+	// owner-only. The panel (and the x-ui CLI) run as the same user
+	// that owns them, so 0700/0600 breaks no legitimate reader; it
+	// only shuts out other local accounts. Existing installs were
+	// created world-readable (fs.ModePerm / umask), so tighten what
+	// is already there too; a chmod failure only warns, it must not
+	// stop the panel from starting.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
+	}
+	if dir != "." && dir != "/" {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			log.Printf("Warning: failed to tighten database directory permissions %s: %v", dir, err)
+		}
+	}
+	// Pre-create a fresh database file at 0600 so SQLite does not
+	// create it with the umask default (0644); a zero-byte file is a
+	// valid empty database to SQLite. Then tighten an existing file.
+	if f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600); err != nil {
+		return err
+	} else {
+		_ = f.Close()
+	}
+	if err := os.Chmod(dbPath, 0o600); err != nil {
+		log.Printf("Warning: failed to tighten database file permissions %s: %v", dbPath, err)
 	}
 
 	var gormLogger logger.Interface
@@ -164,9 +186,19 @@ func InitDB(dbPath string) error {
 	c := &gorm.Config{
 		Logger: gormLogger,
 	}
+	var err error
 	db, err = gorm.Open(sqlite.Open(dbPath), c)
 	if err != nil {
 		return err
+	}
+
+	// L-14: SQLite sidecar files (-wal/-shm in WAL mode, -journal
+	// otherwise) carry the same sensitive content as the database
+	// itself; tighten any that opening the database created.
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if err := os.Chmod(dbPath+suffix, 0o600); err != nil && !os.IsNotExist(err) {
+			log.Printf("Warning: failed to tighten database sidecar permissions %s: %v", dbPath+suffix, err)
+		}
 	}
 
 	if err := initModels(); err != nil {

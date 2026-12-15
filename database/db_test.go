@@ -1,7 +1,9 @@
 package database
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/mhsanaei/3x-ui/v2/database/model"
@@ -66,5 +68,59 @@ func TestInitDBKeepsExistingAdminPassword(t *testing.T) {
 	}
 	if crypto.CheckPasswordHash(second.Password, "admin") {
 		t.Fatal("existing database accepts the default password admin")
+	}
+}
+
+// TestInitDBTightensPermissions (L-14): the database directory and
+// file must be owner-only, both on a fresh install and when an
+// existing install was created world-readable (0755/0644) by older
+// versions.
+func TestInitDBTightensPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permission bits")
+	}
+	dir := filepath.Join(t.TempDir(), "etc-x-ui")
+	dbPath := filepath.Join(dir, "x-ui.db")
+
+	assertMode := func(path string, want os.FileMode) {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Fatalf("%s mode %o, want %o", path, got, want)
+		}
+	}
+
+	// Fresh install: directory and file are created owner-only.
+	if err := InitDB(dbPath); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	if err := CloseDB(); err != nil {
+		t.Fatalf("CloseDB: %v", err)
+	}
+	assertMode(dir, 0o700)
+	assertMode(dbPath, 0o600)
+
+	// Existing loose install: the next InitDB tightens both.
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dbPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitDB(dbPath); err != nil {
+		t.Fatalf("second InitDB: %v", err)
+	}
+	t.Cleanup(func() { CloseDB() })
+	assertMode(dir, 0o700)
+	assertMode(dbPath, 0o600)
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if info, err := os.Stat(dbPath + suffix); err == nil {
+			if got := info.Mode().Perm(); got != 0o600 {
+				t.Fatalf("sidecar %s mode %o, want 600", dbPath+suffix, got)
+			}
+		}
 	}
 }

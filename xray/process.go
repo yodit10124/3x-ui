@@ -368,7 +368,10 @@ func (p *process) Start() (err error) {
 	// temporary name is unique per write so a concurrent start
 	// cannot overwrite another one's config.
 	tmpPath := configPath + ".tmp-" + random.Seq(8)
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+	// L-14: config.json carries every client credential; write it
+	// owner-only (the rename below keeps the temp file's mode).
+	// Panel and Xray run as the same user, so 0600 costs nothing.
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
 		return common.NewErrorf("Failed to write configuration file: %v", err)
 	}
 	if err := os.Rename(tmpPath, configPath); err != nil {

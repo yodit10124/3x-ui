@@ -3,8 +3,10 @@ package service
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/md5"
+	"crypto/sha1"
 	"crypto/sha256"
-	"encoding/hex"
+	"crypto/sha512"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mhsanaei/3x-ui/v2/xray"
 )
 
 // TestDownloadGeofile: a failed download must never damage the old
@@ -424,13 +428,28 @@ func TestStageRollbackCommitBinary(t *testing.T) {
 	})
 }
 
+// officialXrayDgst renders a .dgst body in the real Xray-core
+// release format (one "NAME= hex" line per algorithm, no file
+// name), as verified against v26.11.9's Xray-linux-64.zip.dgst.
+// The previous fixture invented a "SHA256 (file) = ..." shape that
+// matched the parser but that upstream never published, so the
+// tests passed while every real panel Xray update was refused with
+// "no SHA256 entry".
+func officialXrayDgst(content []byte) string {
+	md5Sum := md5.Sum(content)
+	sha1Sum := sha1.Sum(content)
+	sha256Sum := sha256.Sum256(content)
+	sha512Sum := sha512.Sum512(content)
+	return fmt.Sprintf("MD5= %x\nSHA1= %x\nSHA2-256= %x\nSHA2-512= %x\n",
+		md5Sum, sha1Sum, sha256Sum, sha512Sum)
+}
+
 // TestDownloadXRayFromURL (M-4): the Xray release download must be
 // bounded (timeout, size cap, GitHub-only redirects) and the zip must
 // be refused when its .dgst hash file is missing or mismatching.
 func TestDownloadXRayFromURL(t *testing.T) {
 	zipBytes := []byte("fake-xray-zip-content")
-	zipHash := sha256.Sum256(zipBytes)
-	dgst := fmt.Sprintf("SHA256(Xray-test.zip) = %s\n", hex.EncodeToString(zipHash[:]))
+	dgst := officialXrayDgst(zipBytes)
 
 	serve := func(t *testing.T, zipBody []byte, dgstBody string, dgstStatus int, redirectTo string) *httptest.Server {
 		t.Helper()
@@ -484,7 +503,9 @@ func TestDownloadXRayFromURL(t *testing.T) {
 
 	t.Run("mismatching hash refused", func(t *testing.T) {
 		t.Chdir(t.TempDir())
-		badDgst := fmt.Sprintf("SHA256(Xray-test.zip) = %s\n", strings.Repeat("0", 64))
+		badDgst := fmt.Sprintf("MD5= %s\nSHA1= %s\nSHA2-256= %s\nSHA2-512= %s\n",
+			strings.Repeat("0", 32), strings.Repeat("0", 40),
+			strings.Repeat("0", 64), strings.Repeat("0", 128))
 		ts := serve(t, zipBytes, badDgst, http.StatusOK, "")
 		defer ts.Close()
 		if _, err := downloadXRayFromURL(ts.URL+"/Xray-test.zip", "Xray-test.zip"); err == nil {
@@ -586,5 +607,181 @@ func TestExtractZipEntrySizeLimit(t *testing.T) {
 	}
 	if _, err := os.Stat(dest3); !os.IsNotExist(err) {
 		t.Fatalf("zip-bomb entry left a destination behind (stat err = %v)", err)
+	}
+}
+
+// TestUpdateGeofileDownloadsWithoutUpdateMu (L-16): the download
+// phase must not hold updateMu — while a download is stalled,
+// imports and Xray updates (which need the lock) must not be
+// blocked behind it. Only the commit takes the lock.
+func TestUpdateGeofileDownloadsWithoutUpdateMu(t *testing.T) {
+	setupImportTestEnv(t, true)
+	installNoAPITemplate(t)
+	(&ServerService{}).SetManuallyStopped(false)
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-release
+		_, _ = w.Write([]byte("NEW-GEOIP"))
+	}))
+	defer ts.Close()
+
+	origAllowlist := geofileAllowlist
+	geofileAllowlist = map[string]geofileEntry{
+		"geoip.dat": {ts.URL + "/geoip.dat", "geoip.dat"},
+	}
+	t.Cleanup(func() { geofileAllowlist = origAllowlist })
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- (&ServerService{}).UpdateGeofile("geoip.dat") }()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("download never reached the server")
+	}
+	if !updateMu.TryLock() {
+		close(release)
+		t.Fatal("updateMu held during geofile download; imports would block behind it")
+	}
+	updateMu.Unlock()
+
+	close(release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("UpdateGeofile: %v", err)
+	}
+	dest := filepath.Join(os.Getenv("XUI_BIN_FOLDER"), "geoip.dat")
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "NEW-GEOIP" {
+		t.Fatalf("geoip.dat = %q, %v; want the downloaded content", got, err)
+	}
+}
+
+// TestUpdateXrayDownloadsWithoutUpdateMu (L-16): same guarantee for
+// the Xray binary update — the zip download and extraction run
+// without updateMu, while xrayUpdateMu still serialises Xray
+// updates against each other for the whole operation.
+func TestUpdateXrayDownloadsWithoutUpdateMu(t *testing.T) {
+	setupImportTestEnv(t, true)
+	installNoAPITemplate(t)
+	(&ServerService{}).SetManuallyStopped(false)
+
+	// A release zip holding a fake xray binary, plus its .dgst.
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	entry, err := zw.Create("xray")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := entry.Write([]byte("#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo \"Xray 99.1-test (test)\"; exit 0; fi\nexec sleep 60\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	zipBytes := zipBuf.Bytes()
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".dgst") {
+			_, _ = w.Write([]byte(officialXrayDgst(zipBytes)))
+			return
+		}
+		entered <- struct{}{}
+		<-release
+		_, _ = w.Write(zipBytes)
+	}))
+	defer ts.Close()
+
+	origBase := xrayReleaseDownloadBase
+	xrayReleaseDownloadBase = ts.URL
+	t.Cleanup(func() { xrayReleaseDownloadBase = origBase })
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- (&ServerService{}).UpdateXray("v99.1.0") }()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("download never reached the server")
+	}
+	if !updateMu.TryLock() {
+		close(release)
+		t.Fatal("updateMu held during xray download; imports would block behind it")
+	}
+	updateMu.Unlock()
+	if xrayUpdateMu.TryLock() {
+		xrayUpdateMu.Unlock()
+		close(release)
+		t.Fatal("xrayUpdateMu not held during xray update; concurrent updates could interleave")
+	}
+
+	close(release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("UpdateXray: %v", err)
+	}
+	binPath := filepath.Join(os.Getenv("XUI_BIN_FOLDER"), xray.GetBinaryName())
+	if got, err := os.ReadFile(binPath); err != nil || !strings.Contains(string(got), "99.1-test") {
+		t.Fatalf("xray binary after update = %q, %v; want the new fake binary", got, err)
+	}
+}
+
+// TestXrayConfigFilePermissions (L-14): the runtime config.json
+// carries every client credential and must be written owner-only.
+func TestXrayConfigFilePermissions(t *testing.T) {
+	setupImportTestEnv(t, true)
+	proc := xray.NewProcess(&xray.Config{})
+	if err := proc.Start(); err != nil {
+		t.Fatalf("start fake xray: %v", err)
+	}
+	defer proc.Stop()
+	info, err := os.Stat(xray.GetConfigPath())
+	if err != nil {
+		t.Fatalf("stat config.json: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("config.json mode %o, want 600", got)
+	}
+}
+
+// TestParseXrayDgstSHA256OfficialFormat: regression test for the
+// .dgst format bug — the parser used to look for an imagined
+// "SHA256 (file) = ..." line, so it never matched a real Xray-core
+// .dgst and every panel Xray update was refused. The sample below
+// is the official four-line shape (hashes computed over the same
+// content the fixture serves).
+func TestParseXrayDgstSHA256OfficialFormat(t *testing.T) {
+	content := []byte("fake-xray-zip-content")
+	want := fmt.Sprintf("%x", sha256.Sum256(content))
+
+	got, ok := parseXrayDgstSHA256([]byte(officialXrayDgst(content)), "Xray-linux-64.zip")
+	if !ok || got != want {
+		t.Fatalf("official format: got %q, ok=%v; want %q", got, ok, want)
+	}
+
+	// Case and spacing tolerance, CRLF line endings.
+	loose := "md5= " + strings.Repeat("a", 32) + "\r\n" +
+		"sha2-256 =\t" + strings.ToUpper(want) + " \r\n" +
+		"SHA2-512= " + strings.Repeat("b", 128) + "\r\n"
+	got, ok = parseXrayDgstSHA256([]byte(loose), "Xray-linux-64.zip")
+	if !ok || got != want {
+		t.Fatalf("loose format: got %q, ok=%v; want %q", got, ok, want)
+	}
+
+	// The SHA2-512 line must never be mistaken for SHA-256, even
+	// when its first 64 hex characters happen to be the zip hash.
+	trap := "MD5= " + strings.Repeat("a", 32) + "\n" +
+		"SHA2-512= " + want + strings.Repeat("c", 64) + "\n"
+	if got, ok := parseXrayDgstSHA256([]byte(trap), "Xray-linux-64.zip"); ok {
+		t.Fatalf("SHA2-512-only dgst parsed as SHA-256 %q, want no match", got)
+	}
+
+	// Legacy imagined format still works as a fallback.
+	legacy := fmt.Sprintf("SHA256(Xray-linux-64.zip) = %s\n", want)
+	got, ok = parseXrayDgstSHA256([]byte(legacy), "Xray-linux-64.zip")
+	if !ok || got != want {
+		t.Fatalf("legacy format: got %q, ok=%v; want %q", got, ok, want)
 	}
 }

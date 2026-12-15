@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -61,6 +62,28 @@ func (s *PanelService) GetUpdateInfo() (*PanelUpdateInfo, error) {
 	}, nil
 }
 
+// panelUpdateClaimed latches once a panel update has been started
+// (L-17). The updater runs detached and restarts the panel itself,
+// so this process cannot observe it finishing: the claim is held
+// for the rest of the process lifetime and the restarted panel
+// starts with a fresh claim. That deliberately trades a stuck
+// claim (updater died without restarting the panel — further web
+// updates are refused until the panel is restarted manually) for
+// never letting two update.sh runs trample the install directory
+// into a half-updated state, which a plain mutex released on
+// StartUpdate return would still allow seconds apart. A claim is
+// released only when the update never started (download, verify or
+// launch failure), so those failures stay retryable.
+var panelUpdateClaimed atomic.Bool
+
+func claimPanelUpdate() bool {
+	return panelUpdateClaimed.CompareAndSwap(false, true)
+}
+
+func releasePanelUpdateClaim() {
+	panelUpdateClaimed.Store(false)
+}
+
 // StartUpdate starts the official updater outside of the current web request.
 //
 // H-6: the updater script is never executed straight from the network. It is
@@ -82,21 +105,34 @@ func (s *PanelService) StartUpdate() error {
 		return fmt.Errorf("bash is required to run the panel updater: %w", err)
 	}
 
-	// Download and verify first; refuse on any failure. No curl|bash pipe.
-	scriptPath, err := downloadVerifiedUpdateScript()
-	if err != nil {
-		return err
+	// L-17: only one panel update per process lifetime (see
+	// panelUpdateClaimed). A second trigger — double-click, second
+	// admin tab, retried request — is refused outright instead of
+	// starting a competing updater.
+	if !claimPanelUpdate() {
+		return fmt.Errorf("panel update already in progress; if it failed without restarting the panel, restart the panel manually before retrying")
 	}
 	// The updater runs detached (a systemd unit or a background process) and
 	// restarts the panel itself, so the parent cannot delete the temp file
 	// on return: the child shell removes it after the updater exits. Only
-	// delete it here if the update job could not be started at all.
+	// delete it here if the update job could not be started at all, and
+	// only then release the claim so the failure stays retryable.
 	started := false
+	scriptPath := ""
 	defer func() {
 		if !started {
-			os.Remove(scriptPath)
+			releasePanelUpdateClaim()
+			if scriptPath != "" {
+				os.Remove(scriptPath)
+			}
 		}
 	}()
+
+	// Download and verify first; refuse on any failure. No curl|bash pipe.
+	scriptPath, err = downloadVerifiedUpdateScript()
+	if err != nil {
+		return err
+	}
 
 	mainFolder, serviceFolder := resolveUpdateFolders()
 	// Execute the verified local file, never a network pipe. The path is
