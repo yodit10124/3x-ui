@@ -529,14 +529,16 @@ func (s *ServerService) sampleCPUUtilization() (float64, error) {
 // xrayVersionsTimeout bounds the GitHub releases list request
 // (L-12: the old http.Get had no timeout at all, so a stalled
 // network left the handler hanging forever).
-// xrayVersionsMaxBodyBytes bounds the response: the list is
-// per_page=30 and well under 1 MiB in practice. Both are vars so
-// tests can shorten them.
+// xrayVersionsMaxBodyBytes bounds the response. The request asks
+// for per_page=10: Xray release objects carry ~64 assets each, so
+// the API default of 30 releases measured 3.4 MiB on 2026-12-15 and
+// blew the 2 MiB cap, breaking the version picker; 10 releases
+// measured 1.1 MiB. Both are vars so tests can shorten them.
 var xrayVersionsTimeout = 30 * time.Second
 var xrayVersionsMaxBodyBytes int64 = 2 << 20
 
 func (s *ServerService) GetXrayVersions() ([]string, error) {
-	return fetchXrayVersions("https://api.github.com/repos/XTLS/Xray-core/releases")
+	return fetchXrayVersions("https://api.github.com/repos/XTLS/Xray-core/releases?per_page=10")
 }
 
 func fetchXrayVersions(versionsURL string) ([]string, error) {
