@@ -47,6 +47,10 @@ jobs:
           # and following the latest staticcheck is the point.
           version: "latest"
           install-go: false
+          # The action's internal actions/cache pin targets Node 20
+          # (deprecated, forced onto Node 24 with a warning). The
+          # cache only speeds up analysis; setup-go caching stays.
+          use-cache: false
 
       - name: Run tests
         run: go test -race -shuffle=on ./...
