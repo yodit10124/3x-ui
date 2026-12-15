@@ -8,8 +8,48 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
+
+// autoHTTPSReadTimeout bounds the first-read sniff below (M-1): a
+// client that connects and then dribbles or withholds its first bytes
+// must not hold the connection and its goroutine forever. It is a var
+// so tests can shorten it.
+var autoHTTPSReadTimeout = 10 * time.Second
+
+// redirectDomain is the configured web domain (webDomain setting),
+// set by the web server at startup. Empty means no domain is
+// configured and any Host may be redirected — accessing the panel by
+// IP is a legitimate deployment, and with no configured name there is
+// nothing to validate the Host against.
+var redirectDomain atomic.Value // string
+
+// SetRedirectDomain records the configured web domain for the
+// HTTP->HTTPS redirect check (L-22). Called by the web server before
+// it starts accepting connections; safe to call again on restart.
+func SetRedirectDomain(domain string) {
+	redirectDomain.Store(strings.TrimSpace(domain))
+}
+
+func getRedirectDomain() string {
+	if v := redirectDomain.Load(); v != nil {
+		return v.(string)
+	}
+	return ""
+}
+
+// hostMatchesDomain reports whether a request Host header names the
+// configured domain, ignoring any port. DNS names are
+// case-insensitive, so the comparison is too.
+func hostMatchesDomain(host, domain string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.EqualFold(host, domain)
+}
 
 // AutoHttpsConn wraps a net.Conn to provide automatic HTTP to HTTPS redirection.
 // It intercepts the first read to detect HTTP requests and responds with a 307 redirect
@@ -33,7 +73,13 @@ func NewAutoHttpsConn(conn net.Conn) net.Conn {
 
 func (c *AutoHttpsConn) readRequest() bool {
 	c.firstBuf = make([]byte, 2048)
+	// M-1: bound the sniff. The deadline covers only this first
+	// read; it is cleared before returning so the TLS handshake and
+	// the HTTP server's own header timeout govern the connection
+	// from here on.
+	_ = c.Conn.SetReadDeadline(time.Now().Add(autoHTTPSReadTimeout))
 	n, err := c.Conn.Read(c.firstBuf)
+	_ = c.Conn.SetReadDeadline(time.Time{})
 	c.firstBuf = c.firstBuf[:n]
 	if err != nil {
 		return false
@@ -43,6 +89,19 @@ func (c *AutoHttpsConn) readRequest() bool {
 	request, err := http.ReadRequest(bufReader)
 	if err != nil {
 		return false
+	}
+	// L-22: the redirect target is built from the request Host, so
+	// without a check anyone can make the panel 307 to an arbitrary
+	// domain by sending a plain-HTTP request with a forged Host.
+	// When a web domain is configured, only that host is redirected
+	// (the port in Host is kept, so non-standard ports keep
+	// working); anything else is closed without a response. With
+	// no domain configured the Host is redirected as-is — IP access
+	// is legitimate and there is no configured name to check.
+	if domain := getRedirectDomain(); domain != "" && !hostMatchesDomain(request.Host, domain) {
+		c.Close()
+		c.firstBuf = nil
+		return true
 	}
 	resp := http.Response{
 		Header: http.Header{},

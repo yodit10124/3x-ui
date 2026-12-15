@@ -82,6 +82,33 @@ func (f *wrapAssetsFileInfo) ModTime() time.Time {
 	return startTime
 }
 
+// noDirectoryFS refuses to open directories (L-21). http.FileServer
+// answers a directory without an index.html with a generated listing
+// of everything under it; the panel's assets are public files, but
+// there is no reason to enumerate them, and a listing response also
+// confirms the panel's presence and version layout to a scanner.
+// Files open exactly as before.
+type noDirectoryFS struct {
+	fsys fs.FS
+}
+
+func (f noDirectoryFS) Open(name string) (fs.File, error) {
+	file, err := f.fsys.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	if info.IsDir() {
+		file.Close()
+		return nil, fs.ErrNotExist
+	}
+	return file, nil
+}
+
 // EmbeddedHTML returns the embedded HTML templates filesystem for reuse by other servers.
 func EmbeddedHTML() embed.FS {
 	return htmlFS
@@ -179,6 +206,50 @@ func useSecureCookie(certFile, keyFile string, secureCookie bool) bool {
 	return certFile != "" || keyFile != "" || secureCookie
 }
 
+// maxRequestBodyBytes caps every request body the panel reads (M-1).
+// Without a cap, an unauthenticated client could POST an unbounded
+// body to /login: JSON binding reads it all into memory and multipart
+// binding spills past 32 MiB to temp files, so disk and memory were
+// both exhaustible by anyone who can reach the panel port. 32 MiB is
+// far above any legitimate panel request — the largest is an inbound
+// settings payload, a few MiB even with thousands of clients.
+const maxRequestBodyBytes = 32 << 20
+
+// bodyLimitMiddleware wraps the request body in a MaxBytesReader so
+// handlers fail binding instead of consuming unbounded input. The
+// one exception is database import: a real x-ui.db can exceed the
+// global cap, and that handler already enforces its own larger limit
+// (service.ImportDBMaxSize, 512 MiB) before reading. Exempting the
+// exact import path keeps large legitimate imports working; the
+// handler's own cap still bounds the unauthenticated surface (the
+// route itself requires login).
+func bodyLimitMiddleware(basePath string, limit int64) gin.HandlerFunc {
+	importDBPath := basePath + "panel/api/server/importDB"
+	return func(c *gin.Context) {
+		if c.Request.Body != nil && c.Request.URL.Path != importDBPath {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		}
+		c.Next()
+	}
+}
+
+// newPanelHTTPServer builds the panel's HTTP server with the M-1
+// timeouts. ReadHeaderTimeout bounds Slowloris-style header dribble
+// (and the TLS handshake in front of it); IdleTimeout reaps idle
+// keep-alive connections; MaxHeaderBytes bounds header memory.
+// ReadTimeout/WriteTimeout are deliberately NOT set: they would kill
+// long-lived WebSocket connections (which carry their own ping/pong
+// deadlines) and slow getDb downloads, and the request body is
+// already bounded by bodyLimitMiddleware.
+func newPanelHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+}
+
 // initRouter initializes Gin, registers middleware, templates, static
 // assets, controllers and returns the configured engine.
 func (s *Server) initRouter() (*gin.Engine, error) {
@@ -241,6 +312,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		return nil, err
 	}
 	engine.Use(gzip.Gzip(gzip.DefaultCompression))
+	engine.Use(bodyLimitMiddleware(basePath, maxRequestBodyBytes))
 	assetsBasePath := basePath + "assets/"
 
 	store := cookie.NewStore(secret)
@@ -299,7 +371,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		}
 		// Use the registered func map with the loaded templates
 		engine.LoadHTMLFiles(files...)
-		engine.StaticFS(basePath+"assets", http.FS(os.DirFS("web/assets")))
+		engine.StaticFS(basePath+"assets", http.FS(noDirectoryFS{os.DirFS("web/assets")}))
 	} else {
 		// for production
 		template, err := s.getHtmlTemplate(funcMap)
@@ -307,7 +379,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 			return nil, err
 		}
 		engine.SetHTMLTemplate(template)
-		engine.StaticFS(basePath+"assets", http.FS(&wrapAssetsFS{FS: assetsFS}))
+		engine.StaticFS(basePath+"assets", http.FS(noDirectoryFS{&wrapAssetsFS{FS: assetsFS}}))
 	}
 
 	// Apply the redirect middleware (`/xui` to `/panel`)
@@ -451,6 +523,15 @@ func (s *Server) Start() (err error) {
 	if err != nil {
 		return err
 	}
+	webDomain, err := s.settingService.GetWebDomain()
+	if err != nil {
+		return err
+	}
+	// L-22: the HTTP->HTTPS redirect may only target the configured
+	// domain; with none configured it redirects the request Host
+	// as-is (IP access). Set before accepting so no connection is
+	// sniffed against a stale value from a previous start.
+	network.SetRedirectDomain(webDomain)
 	listenAddr := net.JoinHostPort(listen, strconv.Itoa(port))
 	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
@@ -475,9 +556,7 @@ func (s *Server) Start() (err error) {
 	}
 	s.listener = listener
 
-	s.httpServer = &http.Server{
-		Handler: engine,
-	}
+	s.httpServer = newPanelHTTPServer(engine)
 
 	go func() {
 		s.httpServer.Serve(listener)

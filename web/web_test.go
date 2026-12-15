@@ -1101,3 +1101,83 @@ func TestWebSocketThroughReverseProxy(t *testing.T) {
 	}, "panel.example.com")
 	loginThroughProxyExpectCSRFRefusal(t, proxyURL, "https://panel.example.com:8443")
 }
+
+// TestBodyLimitMiddleware (M-1): request bodies past the cap fail to
+// read instead of being consumed unbounded; the importDB path is
+// exempt because it enforces its own larger limit, and bodies under
+// the cap pass through untouched.
+func TestBodyLimitMiddleware(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(bodyLimitMiddleware("/", 1024))
+	readAll := func(c *gin.Context) {
+		body, err := io.ReadAll(c.Request.Body)
+		if err != nil {
+			c.String(http.StatusRequestEntityTooLarge, "too large")
+			return
+		}
+		c.String(http.StatusOK, "%d", len(body))
+	}
+	engine.POST("/login", readAll)
+	engine.POST("/panel/api/server/importDB", readAll)
+
+	post := func(path string, size int) int {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(strings.Repeat("a", size)))
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := post("/login", 512); code != http.StatusOK {
+		t.Fatalf("body under cap: status %d, want 200", code)
+	}
+	if code := post("/login", 4096); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("body over cap: status %d, want 413", code)
+	}
+	if code := post("/panel/api/server/importDB", 4096); code != http.StatusOK {
+		t.Fatalf("importDB body over global cap: status %d, want 200 (own limit applies)", code)
+	}
+}
+
+// TestPanelHTTPServerTimeouts (M-1): the server bounds header reads,
+// idle keep-alives and header size, but sets no Read/WriteTimeout
+// that would kill WebSocket connections or slow downloads.
+func TestPanelHTTPServerTimeouts(t *testing.T) {
+	srv := newPanelHTTPServer(http.NotFoundHandler())
+	if srv.ReadHeaderTimeout != 10*time.Second {
+		t.Fatalf("ReadHeaderTimeout %v, want 10s", srv.ReadHeaderTimeout)
+	}
+	if srv.IdleTimeout != 120*time.Second {
+		t.Fatalf("IdleTimeout %v, want 120s", srv.IdleTimeout)
+	}
+	if srv.MaxHeaderBytes != 1<<20 {
+		t.Fatalf("MaxHeaderBytes %d, want 1MiB", srv.MaxHeaderBytes)
+	}
+	if srv.ReadTimeout != 0 || srv.WriteTimeout != 0 {
+		t.Fatalf("ReadTimeout/WriteTimeout %v/%v, want unset (WebSocket + getDb)", srv.ReadTimeout, srv.WriteTimeout)
+	}
+}
+
+// TestNoDirectoryFS (L-21): directories under the assets tree answer
+// 404 instead of a FileServer listing; files still serve.
+func TestNoDirectoryFS(t *testing.T) {
+	fsys := noDirectoryFS{os.DirFS("assets")}
+	handler := http.FileServer(http.FS(fsys))
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/", http.StatusNotFound},
+		{"/js/", http.StatusNotFound},
+		{"/js/axios-init.js", http.StatusOK},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("GET %s: status %d, want %d", tc.path, rec.Code, tc.want)
+		}
+		if tc.want == http.StatusNotFound && strings.Contains(rec.Body.String(), "axios-init.js") {
+			t.Fatalf("GET %s: body contains a directory listing", tc.path)
+		}
+	}
+}

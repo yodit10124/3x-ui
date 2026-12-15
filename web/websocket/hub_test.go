@@ -470,3 +470,46 @@ func TestHubStopClosesClientsAndWaits(t *testing.T) {
 		t.Fatal("client Send not closed right after Stop")
 	}
 }
+
+// TestHubPerSessionConnectionCap (L-20): one login session may hold at
+// most maxClientsPerSession connections; the next registration is
+// refused (Send closed so its pumps exit), other sessions are
+// unaffected, and freeing a slot lets the session connect again.
+func TestHubPerSessionConnectionCap(t *testing.T) {
+	initTestLogger(t)
+	h := NewHub()
+	h.Start()
+	defer h.Stop()
+
+	var clients []*Client
+	for i := 0; i < maxClientsPerSession; i++ {
+		c := NewClient("cap", "session-cap", 1)
+		if !h.Register(c) {
+			t.Fatalf("registration %d of %d refused, want accepted", i+1, maxClientsPerSession)
+		}
+		clients = append(clients, c)
+	}
+	over := NewClient("cap-over", "session-cap", 1)
+	if h.Register(over) {
+		t.Fatal("registration past the per-session cap accepted, want refused")
+	}
+	if !sendClosed(over) {
+		t.Fatal("refused client's Send not closed")
+	}
+	if n := h.GetClientCount(); n != maxClientsPerSession {
+		t.Fatalf("client count %d, want %d", n, maxClientsPerSession)
+	}
+
+	// A different session is not affected by the first one's cap.
+	other := NewClient("other", "session-other", 1)
+	if !h.Register(other) {
+		t.Fatal("other session refused while first session is at cap")
+	}
+
+	// Freeing one slot lets the capped session register again.
+	h.Unregister(clients[0])
+	again := NewClient("cap-again", "session-cap", 1)
+	if !h.Register(again) {
+		t.Fatal("registration after freeing a slot refused, want accepted")
+	}
+}

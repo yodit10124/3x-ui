@@ -25,9 +25,15 @@ const (
 	clientReadLimit = 512
 )
 
+// Buffer sizes are 4 KiB (L-20, down from 32 KiB): inbound frames are
+// capped at clientReadLimit (512 bytes) and outbound messages stream
+// through the write buffer in chunks however large they are, so the
+// larger buffers only multiplied per-connection memory. Compression
+// stays on; its context is per connection either way, which is what
+// the hub's per-session connection cap bounds.
 var defaultUpgrader = ws.Upgrader{
-	ReadBufferSize:    32768,
-	WriteBufferSize:   32768,
+	ReadBufferSize:    4096,
+	WriteBufferSize:   4096,
 	EnableCompression: true,
 }
 

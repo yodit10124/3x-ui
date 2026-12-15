@@ -38,6 +38,13 @@ const (
 	clientSendQueue   = 512  // ~50s of buffering for a momentarily slow browser.
 	hubBroadcastQueue = 2048 // Headroom for cron-storm + admin-mutation bursts.
 
+	// maxClientsPerSession caps live WebSocket connections per login
+	// session (L-20). The UI opens one per tab, so 16 is generous for
+	// real use; without a cap a single authenticated session (or a
+	// stolen cookie) could open connections until memory and file
+	// descriptors ran out, each holding its send queue and pumps.
+	maxClientsPerSession = 16
+
 	// minBroadcastInterval throttles per-type broadcasts so cron storms or
 	// rapid mutations cannot drown the hub. Bursts within the interval are
 	// dropped (not coalesced); the next broadcast outside the window delivers
@@ -595,8 +602,9 @@ func (h *Hub) GetClientCount() int {
 // connection that is still "on its way in".
 //
 // Registration is refused — and the client's Send channel closed so its
-// pumps exit — when the hub is stopped, or when the injected session
-// validator says the login session is no longer valid. The validation
+// pumps exit — when the hub is stopped, when the injected session
+// validator says the login session is no longer valid, or when the
+// session already holds maxClientsPerSession connections (L-20). The validation
 // runs before the insert (without holding the hub lock, so a slow
 // check cannot stall broadcasts); the stopped flag is re-checked
 // under the lock at insert, so a stop landing mid-validation still
@@ -636,6 +644,25 @@ func (h *Hub) Register(c *Client) bool {
 		if h.revEpoch != epoch {
 			h.mu.Unlock()
 			continue
+		}
+		// L-20: refuse registrations past the per-session cap. The
+		// count runs under the same lock as the insert, so concurrent
+		// registrations cannot race past it. Clients with no session
+		// ID are exempt: they predate session binding and the sweeper
+		// closes them as invalid anyway.
+		if c.SessionID != "" {
+			n := 0
+			for other := range h.clients {
+				if other.SessionID == c.SessionID {
+					n++
+				}
+			}
+			if n >= maxClientsPerSession {
+				h.mu.Unlock()
+				logger.Warningf("WebSocket registration refused for session: already %d connections (cap %d)", n, maxClientsPerSession)
+				c.closeOnce.Do(func() { close(c.Send) })
+				return false
+			}
 		}
 		h.clients[c] = struct{}{}
 		logger.Debugf("WebSocket client connected: %s (total: %d)", c.ID, len(h.clients))
