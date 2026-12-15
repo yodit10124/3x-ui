@@ -405,6 +405,12 @@ func TestGetClientsMalformedSettings(t *testing.T) {
 			t.Fatalf("GetClients(%s) accepted, want an error", settings)
 		}
 	}
+	// Scalar sibling fields (vless decryption, shadowsocks method)
+	// are normal settings, not malformed ones.
+	clients, err := svc.GetClients(&model.Inbound{Settings: `{"clients":[{"email":"a@example.com"}],"decryption":"none","fallbacks":[]}`})
+	if err != nil || len(clients) != 1 || clients[0].Email != "a@example.com" {
+		t.Fatalf("GetClients with scalar siblings = %v, %v; want one client, no error", clients, err)
+	}
 	for _, settings := range []string{"", "{}", `{"clients":[]}`} {
 		clients, err := svc.GetClients(&model.Inbound{Settings: settings})
 		if err != nil || len(clients) != 0 {

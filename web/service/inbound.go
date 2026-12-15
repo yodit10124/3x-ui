@@ -137,18 +137,20 @@ func (s *InboundService) GetClients(inbound *model.Inbound) ([]model.Client, err
 	if strings.TrimSpace(inbound.Settings) == "" {
 		return nil, nil
 	}
-	settings := map[string][]model.Client{}
+	// Decode only the clients field: settings also carry scalar
+	// fields (vless "decryption": "none", shadowsocks "method", ...)
+	// that a map[string][]model.Client decode rejects.
+	var settings struct {
+		Clients []model.Client `json:"clients"`
+	}
 	// L-10: surface malformed settings instead of treating them as
 	// "no clients". In updateClientTraffics that misreading marked
 	// every existing client as removed and deleted their stats rows.
 	if err := json.Unmarshal([]byte(inbound.Settings), &settings); err != nil {
 		return nil, err
 	}
-	if settings == nil {
-		return nil, fmt.Errorf("setting is null")
-	}
 
-	clients := settings["clients"]
+	clients := settings.Clients
 	if clients == nil {
 		return nil, nil
 	}
@@ -2810,14 +2812,17 @@ func (s *InboundService) SearchClientTraffic(query string) (traffic *xray.Client
 
 	traffic.InboundId = inbound.Id
 
-	// Unmarshal settings to get clients
-	settings := map[string][]model.Client{}
+	// Unmarshal settings to get clients (only the clients field:
+	// settings also carry scalar fields a map decode would reject)
+	var settings struct {
+		Clients []model.Client `json:"clients"`
+	}
 	if err := json.Unmarshal([]byte(inbound.Settings), &settings); err != nil {
 		logger.Errorf("Error unmarshalling inbound settings for inbound ID %d: %v", inbound.Id, err)
 		return nil, err
 	}
 
-	clients := settings["clients"]
+	clients := settings.Clients
 	for _, client := range clients {
 		if (client.ID == query || client.Password == query) && client.Email != "" {
 			traffic.Email = client.Email

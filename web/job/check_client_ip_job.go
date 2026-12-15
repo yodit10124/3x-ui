@@ -129,9 +129,11 @@ func (j *CheckClientIpJob) hasLimitIp() bool {
 			continue
 		}
 
-		settings := map[string][]model.Client{}
+		var settings struct {
+			Clients []model.Client `json:"clients"`
+		}
 		json.Unmarshal([]byte(inbound.Settings), &settings)
-		clients := settings["clients"]
+		clients := settings.Clients
 
 		for _, client := range clients {
 			limitIp := client.LimitIP
@@ -359,9 +361,11 @@ func (j *CheckClientIpJob) updateInboundClientIps(inboundClientIps *model.Inboun
 		return false
 	}
 
-	settings := map[string][]model.Client{}
+	var settings struct {
+		Clients []model.Client `json:"clients"`
+	}
 	json.Unmarshal([]byte(inbound.Settings), &settings)
-	clients := settings["clients"]
+	clients := settings.Clients
 
 	// Find the client's IP limit
 	var limitIp int
@@ -617,11 +621,13 @@ func (j *CheckClientIpJob) getInboundByEmail(clientEmail string) (*model.Inbound
 		return nil, err
 	}
 	for i := range inbounds {
-		var settings map[string][]model.Client
+		var settings struct {
+			Clients []model.Client `json:"clients"`
+		}
 		if err := json.Unmarshal([]byte(inbounds[i].Settings), &settings); err != nil {
 			continue
 		}
-		for _, client := range settings["clients"] {
+		for _, client := range settings.Clients {
 			if client.Email == clientEmail {
 				return &inbounds[i], nil
 			}
