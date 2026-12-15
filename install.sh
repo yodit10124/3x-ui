@@ -27,20 +27,43 @@ else
 fi
 echo "The OS release is: $release"
 
-# H6: verify a downloaded release tarball against a checksum supplied by the
-# operator (XUI_TARBALL_SHA256). The upstream release publishes no .sha256
-# file, so without this variable there is nothing trustworthy to check
-# against - the script warns and continues instead of inventing a hash.
+# Verify a downloaded release tarball's SHA256 before it is extracted as
+# root. The release publishes a "<tarball>.sha256" sidecar next to each
+# asset; fetch it from the same release and check the tarball against it,
+# aborting on mismatch. An operator-supplied XUI_TARBALL_SHA256 takes
+# precedence over the sidecar (pinning a hash obtained out of band is the
+# stronger check: a sidecar from the same release cannot detect a fully
+# compromised release, only a corrupted or swapped tarball).
+#
+# Releases published before sidecars existed have no .sha256 file; when it
+# cannot be fetched the script warns and continues so installing an old
+# version still works, instead of inventing a hash.
 verify_tarball_sha256() {
     local file="$1"
+    local url="${2:-}"
+    local expected=""
     if [ -n "${XUI_TARBALL_SHA256:-}" ]; then
-        echo "${XUI_TARBALL_SHA256}  ${file}" | sha256sum -c - || {
-            echo "SHA256 verification failed for ${file}, aborting."
-            exit 1
-        }
+        expected="${XUI_TARBALL_SHA256}"
+    elif [ -n "${url}" ]; then
+        local tmp_sum
+        tmp_sum=$(mktemp) || tmp_sum=""
+        if [ -n "${tmp_sum}" ] && curl -4fsSL --max-time 30 -o "${tmp_sum}" "${url}.sha256" 2> /dev/null; then
+            expected=$(awk 'NR==1 {print $1}' "${tmp_sum}")
+        fi
+        [ -n "${tmp_sum}" ] && rm -f "${tmp_sum}"
+        if [[ ! "${expected}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo -e "${yellow}Warning: no SHA256 checksum file for this release (or it could not be fetched); skipping tarball verification. Set XUI_TARBALL_SHA256 to pin an expected hash.${plain}"
+            return 0
+        fi
     else
-        echo "Warning: no XUI_TARBALL_SHA256 provided and upstream publishes no checksum file; skipping tarball verification."
+        echo -e "${yellow}Warning: no XUI_TARBALL_SHA256 provided; skipping tarball verification.${plain}"
+        return 0
     fi
+    echo "${expected}  ${file}" | sha256sum -c - || {
+        echo -e "${red}SHA256 verification failed for ${file}, aborting.${plain}"
+        exit 1
+    }
+    echo -e "${green}SHA256 verification passed for ${file}.${plain}"
 }
 
 arch() {
@@ -1071,7 +1094,7 @@ install_x-ui() {
             echo -e "${red}Downloading x-ui failed, please be sure that your server can access GitHub ${plain}"
             exit 1
         fi
-        verify_tarball_sha256 ${xui_folder}-linux-$(arch).tar.gz
+        verify_tarball_sha256 ${xui_folder}-linux-$(arch).tar.gz "https://github.com/yodit10124/3x-ui/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz"
     else
         tag_version=$1
         tag_version_numeric=${tag_version#v}
@@ -1089,7 +1112,7 @@ install_x-ui() {
             echo -e "${red}Download x-ui $1 failed, please check if the version exists ${plain}"
             exit 1
         fi
-        verify_tarball_sha256 ${xui_folder}-linux-$(arch).tar.gz
+        verify_tarball_sha256 ${xui_folder}-linux-$(arch).tar.gz "${url}"
     fi
     curl -4fLRo /usr/bin/x-ui-temp https://raw.githubusercontent.com/yodit10124/3x-ui/main/x-ui.sh
     if [[ $? -ne 0 ]]; then
