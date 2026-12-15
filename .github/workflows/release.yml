@@ -7,6 +7,10 @@ on:
       - "v*.*.*"
   pull_request:
 
+# Actions are pinned to commit SHAs (2026-12-15 audit L-23);
+# .github/dependabot.yml keeps them updated via PRs, so the pins
+# never need manual version bumps.
+
 jobs:
   analyze:
     name: Analyze Go code
@@ -16,10 +20,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           cache: true
@@ -37,8 +41,10 @@ jobs:
         run: go vet ./...
 
       - name: Run staticcheck
-        uses: dominikh/staticcheck-action@v1
+        uses: dominikh/staticcheck-action@9716614d4101e79b4340dd97b10e54d68234e431 # v1
         with:
+          # Deliberately unpinned: this job holds a read-only token,
+          # and following the latest staticcheck is the point.
           version: "latest"
           install-go: false
 
@@ -47,8 +53,10 @@ jobs:
 
   build:
     needs: analyze
+    # Read-only: publishing happens in the separate release job, so
+    # PR builds never hold a write token (audit L-23).
     permissions:
-      contents: write
+      contents: read
     strategy:
       matrix:
         platform:
@@ -62,10 +70,10 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           check-latest: true
@@ -92,6 +100,10 @@ jobs:
           echo "Downloading: $TARBALL_URL"
           cd /tmp
           curl -fL -sS -o "$(basename "$TARBALL_URL")" "$TARBALL_BASE/$TARBALL_URL"
+          # Bootlin publishes a .sha256 next to each toolchain tarball;
+          # verify before executing anything from it (audit M-5).
+          curl -fL -sS -o "$(basename "$TARBALL_URL" .tar.xz).sha256" "$TARBALL_BASE/$(basename "$TARBALL_URL" .tar.xz).sha256"
+          sha256sum -c "$(basename "$TARBALL_URL" .tar.xz).sha256"
           tar -xf "$(basename "$TARBALL_URL")"
           TOOLCHAIN_DIR=$(find . -maxdepth 1 -type d -name "${BOOTLIN_ARCH}--musl--stable-*" | head -n1)
           export PATH="$(realpath "$TOOLCHAIN_DIR")/bin:$PATH"
@@ -112,9 +124,25 @@ jobs:
           mkdir x-ui/bin
           cd x-ui/bin
 
+          # Verify a downloaded file against a checksum published next
+          # to it ("<hash>  <file>" format; only the hash field is
+          # trusted, the filename inside is ignored).
+          verify_sha256() {
+            local file="$1" sum_url="$2" expected
+            expected=$(curl -fsSL "$sum_url" | awk 'NR==1 {print $1}')
+            if ! echo "$expected" | grep -qE '^[0-9a-fA-F]{64}$'; then
+              echo "Failed to fetch a valid SHA256 for $file from $sum_url" >&2
+              exit 1
+            fi
+            echo "$expected  $file" | sha256sum -c -
+          }
+
           # Download dependencies
           # Default to the latest Xray-core release; fall back to the last
-          # known-good version if the GitHub API is unreachable.
+          # known-good version if the GitHub API is unreachable. Either
+          # way the zip is verified against the official .dgst published
+          # with that release before it is unpacked (audit M-5), the same
+          # check the panel applies to runtime Xray updates.
           XRAY_VERSION=$(curl -sL "https://api.github.com/repos/XTLS/Xray-core/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
           if [ -z "$XRAY_VERSION" ]; then
             echo "Warning: could not fetch latest Xray-core version, falling back to v26.4.25"
@@ -122,42 +150,40 @@ jobs:
           fi
           echo "Using Xray-core ${XRAY_VERSION}"
           Xray_URL="https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/"
-          if [ "${{ matrix.platform }}" == "amd64" ]; then
-            wget -q ${Xray_URL}Xray-linux-64.zip
-            unzip Xray-linux-64.zip
-            rm -f Xray-linux-64.zip
-          elif [ "${{ matrix.platform }}" == "arm64" ]; then
-            wget -q ${Xray_URL}Xray-linux-arm64-v8a.zip
-            unzip Xray-linux-arm64-v8a.zip
-            rm -f Xray-linux-arm64-v8a.zip
-          elif [ "${{ matrix.platform }}" == "armv7" ]; then
-            wget -q ${Xray_URL}Xray-linux-arm32-v7a.zip
-            unzip Xray-linux-arm32-v7a.zip
-            rm -f Xray-linux-arm32-v7a.zip
-          elif [ "${{ matrix.platform }}" == "armv6" ]; then
-            wget -q ${Xray_URL}Xray-linux-arm32-v6.zip
-            unzip Xray-linux-arm32-v6.zip
-            rm -f Xray-linux-arm32-v6.zip
-          elif [ "${{ matrix.platform }}" == "386" ]; then
-            wget -q ${Xray_URL}Xray-linux-32.zip
-            unzip Xray-linux-32.zip
-            rm -f Xray-linux-32.zip
-          elif [ "${{ matrix.platform }}" == "armv5" ]; then
-            wget -q ${Xray_URL}Xray-linux-arm32-v5.zip
-            unzip Xray-linux-arm32-v5.zip
-            rm -f Xray-linux-arm32-v5.zip
-          elif [ "${{ matrix.platform }}" == "s390x" ]; then
-            wget -q ${Xray_URL}Xray-linux-s390x.zip
-            unzip Xray-linux-s390x.zip
-            rm -f Xray-linux-s390x.zip
+          case "${{ matrix.platform }}" in
+            amd64) XRAY_ZIP="Xray-linux-64.zip" ;;
+            arm64) XRAY_ZIP="Xray-linux-arm64-v8a.zip" ;;
+            armv7) XRAY_ZIP="Xray-linux-arm32-v7a.zip" ;;
+            armv6) XRAY_ZIP="Xray-linux-arm32-v6.zip" ;;
+            386) XRAY_ZIP="Xray-linux-32.zip" ;;
+            armv5) XRAY_ZIP="Xray-linux-arm32-v5.zip" ;;
+            s390x) XRAY_ZIP="Xray-linux-s390x.zip" ;;
+          esac
+          wget -q "${Xray_URL}${XRAY_ZIP}"
+          # .dgst lines look like "SHA2-256= <hash>".
+          XRAY_SHA256=$(curl -fsSL "${Xray_URL}${XRAY_ZIP}.dgst" | sed -n 's/^SHA2-256=[[:space:]]*//p' | head -n1)
+          if ! echo "$XRAY_SHA256" | grep -qE '^[0-9a-fA-F]{64}$'; then
+            echo "No SHA2-256 entry in ${XRAY_ZIP}.dgst; refusing unverified Xray zip" >&2
+            exit 1
           fi
+          echo "$XRAY_SHA256  $XRAY_ZIP" | sha256sum -c -
+          unzip "$XRAY_ZIP"
+          rm -f "$XRAY_ZIP"
           rm -f geoip.dat geosite.dat
-          wget -q https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat
-          wget -q https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
-          wget -q -O geoip_IR.dat https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geoip.dat
-          wget -q -O geosite_IR.dat https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geosite.dat
-          wget -q -O geoip_RU.dat https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat
-          wget -q -O geosite_RU.dat https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat
+          # All three geo upstreams publish a .sha256sum next to each
+          # .dat; latest data, but a corrupted or swapped file fails
+          # the build instead of shipping (audit M-5).
+          download_geo() {
+            local url="$1" dest="$2"
+            wget -q -O "$dest" "$url"
+            verify_sha256 "$dest" "${url}.sha256sum"
+          }
+          download_geo https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat geoip.dat
+          download_geo https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat geosite.dat
+          download_geo https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geoip.dat geoip_IR.dat
+          download_geo https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geosite.dat geosite_IR.dat
+          download_geo https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat geoip_RU.dat
+          download_geo https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat geosite_RU.dat
           mv xray xray-linux-${{ matrix.platform }}
           cd ../..
 
@@ -171,34 +197,12 @@ jobs:
           cat x-ui-linux-${{ matrix.platform }}.tar.gz.sha256
 
       - name: Upload files to Artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: x-ui-linux-${{ matrix.platform }}
           path: |
             ./x-ui-linux-${{ matrix.platform }}.tar.gz
             ./x-ui-linux-${{ matrix.platform }}.tar.gz.sha256
-
-      - name: Upload files to GH release
-        uses: svenstaro/upload-release-action@v2
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          tag: ${{ github.ref_name }}
-          file: x-ui-linux-${{ matrix.platform }}.tar.gz
-          asset_name: x-ui-linux-${{ matrix.platform }}.tar.gz
-          overwrite: true
-          prerelease: false
-
-      - name: Upload checksum to GH release
-        uses: svenstaro/upload-release-action@v2
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          tag: ${{ github.ref_name }}
-          file: x-ui-linux-${{ matrix.platform }}.tar.gz.sha256
-          asset_name: x-ui-linux-${{ matrix.platform }}.tar.gz.sha256
-          overwrite: true
-          prerelease: false
 
   # =================================
   #  Windows Build
@@ -206,8 +210,9 @@ jobs:
   build-windows:
     name: Build for Windows
     needs: analyze
+    # Read-only: publishing happens in the separate release job.
     permissions:
-      contents: write
+      contents: read
     strategy:
       matrix:
         platform:
@@ -215,16 +220,16 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           check-latest: true
 
       - name: Install MSYS2
-        uses: msys2/setup-msys2@v2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         with:
           msystem: MINGW64
           update: true
@@ -257,9 +262,27 @@ jobs:
           mkdir x-ui\bin
           cd x-ui\bin
 
+          # Verify a downloaded file against a checksum published next
+          # to it ("<hash>  <file>" format; only the hash is trusted).
+          function Verify-Sha256($File, $SumUrl) {
+            Invoke-WebRequest -Uri $SumUrl -OutFile "$File.sha256sum"
+            $expected = ((Get-Content "$File.sha256sum" -Raw) -split '\s+')[0]
+            Remove-Item "$File.sha256sum"
+            if ($expected -notmatch '^[0-9a-fA-F]{64}$') { throw "No valid SHA256 for $File from $SumUrl" }
+            $actual = (Get-FileHash $File -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $expected.ToLower()) { throw "SHA256 mismatch for $File" }
+            Write-Host "$File`: OK"
+          }
+          function Download-Geo($Url, $Dest) {
+            Invoke-WebRequest -Uri $Url -OutFile $Dest
+            Verify-Sha256 $Dest "$Url.sha256sum"
+          }
+
           # Download Xray for Windows
           # Default to the latest Xray-core release; fall back to the last
-          # known-good version if the GitHub API is unreachable.
+          # known-good version if the GitHub API is unreachable. Either
+          # way the zip is verified against the official .dgst published
+          # with that release before it is unpacked (audit M-5).
           try {
             $XRAY_VERSION = (Invoke-RestMethod -Uri "https://api.github.com/repos/XTLS/Xray-core/releases/latest").tag_name
           } catch {
@@ -272,15 +295,23 @@ jobs:
           Write-Host "Using Xray-core $XRAY_VERSION"
           $Xray_URL = "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/"
           Invoke-WebRequest -Uri "${Xray_URL}Xray-windows-64.zip" -OutFile "Xray-windows-64.zip"
+          Invoke-WebRequest -Uri "${Xray_URL}Xray-windows-64.zip.dgst" -OutFile "Xray-windows-64.zip.dgst"
+          $dgst = Get-Content "Xray-windows-64.zip.dgst" -Raw
+          $expected = [regex]::Match($dgst, '(?m)^SHA2-256=\s*([0-9a-fA-F]{64})').Groups[1].Value
+          if (-not $expected) { throw "No SHA2-256 entry in Xray-windows-64.zip.dgst; refusing unverified Xray zip" }
+          $actual = (Get-FileHash "Xray-windows-64.zip" -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected.ToLower()) { throw "SHA256 mismatch for Xray-windows-64.zip" }
+          Write-Host "Xray-windows-64.zip: OK"
+          Remove-Item "Xray-windows-64.zip.dgst"
           Expand-Archive -Path "Xray-windows-64.zip" -DestinationPath .
           Remove-Item "Xray-windows-64.zip"
           Remove-Item geoip.dat, geosite.dat -ErrorAction SilentlyContinue
-          Invoke-WebRequest -Uri "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat" -OutFile "geoip.dat"
-          Invoke-WebRequest -Uri "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat" -OutFile "geosite.dat"
-          Invoke-WebRequest -Uri "https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geoip.dat" -OutFile "geoip_IR.dat"
-          Invoke-WebRequest -Uri "https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geosite.dat" -OutFile "geosite_IR.dat"
-          Invoke-WebRequest -Uri "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat" -OutFile "geoip_RU.dat"
-          Invoke-WebRequest -Uri "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat" -OutFile "geosite_RU.dat"
+          Download-Geo "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat" "geoip.dat"
+          Download-Geo "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat" "geosite.dat"
+          Download-Geo "https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geoip.dat" "geoip_IR.dat"
+          Download-Geo "https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geosite.dat" "geosite_IR.dat"
+          Download-Geo "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat" "geoip_RU.dat"
+          Download-Geo "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat" "geosite_RU.dat"
           Rename-Item xray.exe xray-windows-amd64.exe
           cd ..
           Copy-Item -Path ..\windows_files\* -Destination . -Recurse
@@ -297,31 +328,56 @@ jobs:
           Get-Content x-ui-windows-amd64.zip.sha256
 
       - name: Upload files to Artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: x-ui-windows-amd64
           path: |
             ./x-ui-windows-amd64.zip
             ./x-ui-windows-amd64.zip.sha256
 
-      - name: Upload files to GH release
-        uses: svenstaro/upload-release-action@v2
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+  # =================================
+  #  Publish GH release (tag pushes only)
+  # =================================
+  # Single job with the write token: it collects every matrix
+  # artifact and uploads them together. The previous per-matrix-job
+  # uploads raced on release creation and could publish a partial
+  # release; build jobs now hold read-only tokens, so PR builds
+  # never see a write token at all (audit L-23).
+  release:
+    name: Publish GH release
+    needs: [build, build-windows]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          tag: ${{ github.ref_name }}
-          file: x-ui-windows-amd64.zip
-          asset_name: x-ui-windows-amd64.zip
-          overwrite: true
-          prerelease: false
+          pattern: x-ui-*
+          merge-multiple: true
+          path: release-assets
 
-      - name: Upload checksum to GH release
-        uses: svenstaro/upload-release-action@v2
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          tag: ${{ github.ref_name }}
-          file: x-ui-windows-amd64.zip.sha256
-          asset_name: x-ui-windows-amd64.zip.sha256
-          overwrite: true
-          prerelease: false
+      - name: Upload assets to GH release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd release-assets
+          ls -la
+          # Every platform asset plus its .sha256 sidecar must be
+          # present and self-consistent before anything is published.
+          for f in x-ui-linux-amd64.tar.gz x-ui-linux-arm64.tar.gz \
+                   x-ui-linux-armv7.tar.gz x-ui-linux-armv6.tar.gz \
+                   x-ui-linux-386.tar.gz x-ui-linux-armv5.tar.gz \
+                   x-ui-linux-s390x.tar.gz x-ui-windows-amd64.zip; do
+            [ -f "$f" ] || { echo "Missing release asset: $f" >&2; exit 1; }
+            [ -f "$f.sha256" ] || { echo "Missing checksum sidecar: $f.sha256" >&2; exit 1; }
+            sha256sum -c "$f.sha256"
+          done
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" x-ui-* --clobber
+          else
+            gh release create "$TAG" x-ui-* --title "$TAG" --notes ""
+          fi

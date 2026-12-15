@@ -12,6 +12,20 @@ ExecStart=/usr/local/x-ui/x-ui
 ExecReload=kill -USR1 $MAINPID
 Restart=on-failure
 RestartSec=5s
+# Conservative sandboxing (2026-12-15 audit L-24). The panel and the
+# Xray child it spawns write only to the paths in ReadWritePaths:
+# the database in /etc/x-ui, bin/config.json + geo files + crash
+# logs under /usr/local/x-ui, and logs in /var/log/x-ui. The "-"
+# prefix keeps the unit startable if a path does not exist yet.
+# No CapabilityBoundingSet: the panel-update fallback runs update.sh
+# as a child of this service, and it needs chown/tar ownership
+# handling that a reduced capability set would break. No PrivateTmp
+# either: the panel writes the verified update.sh to a temp file and
+# runs it via systemd-run, whose unit sees the host /tmp, not this
+# service's private one - PrivateTmp would break web updates.
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=-/etc/x-ui -/usr/local/x-ui -/var/log/x-ui
 
 [Install]
 WantedBy=multi-user.target

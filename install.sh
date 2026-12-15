@@ -66,6 +66,51 @@ verify_tarball_sha256() {
     echo -e "${green}SHA256 verification passed for ${file}.${plain}"
 }
 
+# Install acme.sh from the latest GitHub release tarball instead of
+# `curl https://get.acme.sh | sh` (audit M-4): the archive is
+# downloaded to a file over HTTPS first, then the extracted
+# acme.sh --install performs the same ~/.acme.sh + cron setup that
+# get.acme.sh performed. Follows the latest release automatically;
+# nothing is pinned to a version that would need manual bumps.
+install_acme_from_github() {
+    local tag tmpdir rc
+    # Resolve via the releases/latest redirect instead of the API:
+    # unauthenticated API calls are rate-limited per IP and a limit
+    # hit must not block certificate setup.
+    tag=$(curl -fsSLI --max-time 30 -o /dev/null -w '%{url_effective}' "https://github.com/acmesh-official/acme.sh/releases/latest" | sed -E 's|.*/tag/||')
+    if [[ ! "$tag" =~ ^[0-9A-Za-z._-]+$ ]]; then
+        echo -e "${red}Failed to resolve the latest acme.sh release tag.${plain}"
+        return 1
+    fi
+    tmpdir=$(mktemp -d) || return 1
+    if ! curl -fsSL --max-time 120 -o "${tmpdir}/acme.tar.gz" "https://github.com/acmesh-official/acme.sh/archive/refs/tags/${tag}.tar.gz"; then
+        echo -e "${red}Failed to download acme.sh ${tag} from GitHub.${plain}"
+        rm -rf "${tmpdir}"
+        return 1
+    fi
+    if ! tar -xzf "${tmpdir}/acme.tar.gz" -C "${tmpdir}"; then
+        echo -e "${red}Failed to extract the acme.sh ${tag} tarball.${plain}"
+        rm -rf "${tmpdir}"
+        return 1
+    fi
+    (cd "${tmpdir}/acme.sh-${tag}" && ./acme.sh --install)
+    rc=$?
+    rm -rf "${tmpdir}"
+    return ${rc}
+}
+
+# Guard for the recursive deletes below (audit L-24): xui_folder
+# comes from the XUI_MAIN_FOLDER environment variable, so refuse to
+# rm -rf anything that is not a plausible install directory - an
+# absolute path with at least two components and no ".." - instead
+# of trusting the environment blindly.
+check_xui_folder_safe() {
+    if [[ ! "${xui_folder}" =~ ^/[^/]+(/[^/]+)+$ ]] || [[ "${xui_folder}" == *".."* ]]; then
+        echo -e "${red}Refusing to operate on suspicious XUI_MAIN_FOLDER: ${xui_folder}${plain}"
+        exit 1
+    fi
+}
+
 arch() {
     case "$(uname -m)" in
         x86_64 | x64 | amd64) echo 'amd64' ;;
@@ -152,7 +197,7 @@ gen_random_string() {
 install_acme() {
     echo -e "${green}Installing acme.sh for SSL certificate management...${plain}"
     cd ~ || return 1
-    curl -s https://get.acme.sh | sh > /dev/null 2>&1
+    install_acme_from_github > /dev/null 2>&1
     if [ $? -ne 0 ]; then
         echo -e "${red}Failed to install acme.sh${plain}"
         return 1
@@ -390,7 +435,7 @@ ssl_cert_issue() {
     if ! command -v ~/.acme.sh/acme.sh &> /dev/null; then
         echo "acme.sh could not be found. Installing now..."
         cd ~ || return 1
-        curl -s https://get.acme.sh | sh
+        install_acme_from_github
         if [ $? -ne 0 ]; then
             echo -e "${red}Failed to install acme.sh${plain}"
             return 1
@@ -1088,6 +1133,10 @@ install_x-ui() {
                 exit 1
             fi
         fi
+        if [[ ! "${tag_version}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo -e "${red}Invalid release tag from GitHub API: ${tag_version}${plain}"
+            exit 1
+        fi
         echo -e "Got x-ui latest version: ${tag_version}, beginning the installation..."
         curl -4fLRo ${xui_folder}-linux-$(arch).tar.gz https://github.com/yodit10124/3x-ui/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz
         if [[ $? -ne 0 ]]; then
@@ -1097,6 +1146,13 @@ install_x-ui() {
         verify_tarball_sha256 ${xui_folder}-linux-$(arch).tar.gz "https://github.com/yodit10124/3x-ui/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz"
     else
         tag_version=$1
+        # The tag is interpolated into download URLs below; only a
+        # plain release-tag shape is accepted (same check
+        # config_update_sha256 applies).
+        if [[ ! "${tag_version}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo -e "${red}Invalid version format: ${tag_version} (expected a release tag like v2.9.4-c7). Exiting installation.${plain}"
+            exit 1
+        fi
         tag_version_numeric=${tag_version#v}
         min_version="2.3.5"
 
@@ -1114,11 +1170,6 @@ install_x-ui() {
         fi
         verify_tarball_sha256 ${xui_folder}-linux-$(arch).tar.gz "${url}"
     fi
-    curl -4fLRo /usr/bin/x-ui-temp https://raw.githubusercontent.com/yodit10124/3x-ui/main/x-ui.sh
-    if [[ $? -ne 0 ]]; then
-        echo -e "${red}Failed to download x-ui.sh${plain}"
-        exit 1
-    fi
 
     # Stop x-ui service and remove old resources
     if [[ -e ${xui_folder}/ ]]; then
@@ -1127,6 +1178,7 @@ install_x-ui() {
         else
             systemctl stop x-ui
         fi
+        check_xui_folder_safe
         rm ${xui_folder}/ -rf
     fi
 
@@ -1145,10 +1197,24 @@ install_x-ui() {
     fi
     chmod +x x-ui bin/xray-linux-$(arch)
 
-    # Update x-ui cli and se set permission
-    mv -f /usr/bin/x-ui-temp /usr/bin/x-ui
+    # Update x-ui cli and se set permission. The menu script ships
+    # inside the (checksum-verified) tarball at exactly this release
+    # version, so install that copy instead of downloading x-ui.sh
+    # from the rolling main branch (audit M-4). Very old tarballs
+    # without it fall back to the same release tag, never main.
+    if [ -f "x-ui.sh" ]; then
+        cp -f x-ui.sh /usr/bin/x-ui
+    else
+        curl -4fLRo /usr/bin/x-ui https://raw.githubusercontent.com/yodit10124/3x-ui/${tag_version}/x-ui.sh
+        if [[ $? -ne 0 ]]; then
+            echo -e "${red}Failed to download x-ui.sh${plain}"
+            exit 1
+        fi
+    fi
     chmod +x /usr/bin/x-ui
-    mkdir -p /var/log/x-ui
+    # Panel state (database, logs) is not world-readable (audit L-14).
+    mkdir -p /etc/x-ui /var/log/x-ui
+    chmod 700 /etc/x-ui /var/log/x-ui
     config_after_install
 
     # Etckeeper compatibility
@@ -1166,7 +1232,7 @@ install_x-ui() {
     fi
 
     if [[ $release == "alpine" ]]; then
-        curl -4fLRo /etc/init.d/x-ui https://raw.githubusercontent.com/yodit10124/3x-ui/main/x-ui.rc
+        curl -4fLRo /etc/init.d/x-ui https://raw.githubusercontent.com/yodit10124/3x-ui/${tag_version}/x-ui.rc
         if [[ $? -ne 0 ]]; then
             echo -e "${red}Failed to download x-ui.rc${plain}"
             exit 1
@@ -1223,13 +1289,13 @@ install_x-ui() {
             echo -e "${yellow}Service files not found in tar.gz, downloading from GitHub...${plain}"
             case "${release}" in
                 ubuntu | debian | armbian)
-                    curl -4fLRo ${xui_service}/x-ui.service https://raw.githubusercontent.com/yodit10124/3x-ui/main/x-ui.service.debian > /dev/null 2>&1
+                    curl -4fLRo ${xui_service}/x-ui.service https://raw.githubusercontent.com/yodit10124/3x-ui/${tag_version}/x-ui.service.debian > /dev/null 2>&1
                     ;;
                 arch | manjaro | parch)
-                    curl -4fLRo ${xui_service}/x-ui.service https://raw.githubusercontent.com/yodit10124/3x-ui/main/x-ui.service.arch > /dev/null 2>&1
+                    curl -4fLRo ${xui_service}/x-ui.service https://raw.githubusercontent.com/yodit10124/3x-ui/${tag_version}/x-ui.service.arch > /dev/null 2>&1
                     ;;
                 *)
-                    curl -4fLRo ${xui_service}/x-ui.service https://raw.githubusercontent.com/yodit10124/3x-ui/main/x-ui.service.rhel > /dev/null 2>&1
+                    curl -4fLRo ${xui_service}/x-ui.service https://raw.githubusercontent.com/yodit10124/3x-ui/${tag_version}/x-ui.service.rhel > /dev/null 2>&1
                     ;;
             esac
 

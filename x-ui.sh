@@ -107,8 +107,93 @@ before_show_menu() {
     show_menu
 }
 
+# Resolve the latest release tag from the GitHub API (audit M-4):
+# menu install/update/self-update fetch scripts from that immutable
+# tag instead of the rolling main branch, so a stray or malicious
+# push to main is never executed as root from the menu. The tag
+# shape is validated before it is interpolated into any URL.
+latest_release_tag() {
+    local tag
+    tag=$(curl -fsSL --max-time 30 "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=1" 2> /dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+    if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+        tag=$(curl -4 -fsSL --max-time 30 "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=1" 2> /dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+    fi
+    if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+        return 1
+    fi
+    echo "$tag"
+}
+
+# Download a script from the latest release tag to a temp file and
+# run it. curl -f makes HTTP errors fail here instead of feeding an
+# error page to bash, which the old `bash <(curl -Ls .../main/...)`
+# happily executed.
+run_release_script() {
+    local script="$1" tag tmp rc
+    tag=$(latest_release_tag)
+    if [[ $? -ne 0 || -z "$tag" ]]; then
+        LOGE "Failed to resolve the latest x-ui release tag; aborting."
+        return 1
+    fi
+    tmp=$(mktemp) || return 1
+    if ! curl -fL --max-time 60 -o "$tmp" "https://raw.githubusercontent.com/yodit10124/3x-ui/${tag}/${script}"; then
+        LOGE "Failed to download ${script} (${tag}); aborting."
+        rm -f "$tmp"
+        return 1
+    fi
+    bash "$tmp"
+    rc=$?
+    rm -f "$tmp"
+    return ${rc}
+}
+
+# Install acme.sh from the latest GitHub release tarball instead of
+# `curl https://get.acme.sh | sh` (audit M-4): the archive is
+# downloaded to a file over HTTPS first, then the extracted
+# acme.sh --install performs the same ~/.acme.sh + cron setup that
+# get.acme.sh performed. Follows the latest release automatically;
+# nothing is pinned to a version that would need manual bumps.
+install_acme_from_github() {
+    local tag tmpdir rc
+    # Resolve via the releases/latest redirect instead of the API:
+    # unauthenticated API calls are rate-limited per IP and a limit
+    # hit must not block certificate setup.
+    tag=$(curl -fsSLI --max-time 30 -o /dev/null -w '%{url_effective}' "https://github.com/acmesh-official/acme.sh/releases/latest" | sed -E 's|.*/tag/||')
+    if [[ ! "$tag" =~ ^[0-9A-Za-z._-]+$ ]]; then
+        LOGE "Failed to resolve the latest acme.sh release tag."
+        return 1
+    fi
+    tmpdir=$(mktemp -d) || return 1
+    if ! curl -fsSL --max-time 120 -o "${tmpdir}/acme.tar.gz" "https://github.com/acmesh-official/acme.sh/archive/refs/tags/${tag}.tar.gz"; then
+        LOGE "Failed to download acme.sh ${tag} from GitHub."
+        rm -rf "${tmpdir}"
+        return 1
+    fi
+    if ! tar -xzf "${tmpdir}/acme.tar.gz" -C "${tmpdir}"; then
+        LOGE "Failed to extract the acme.sh ${tag} tarball."
+        rm -rf "${tmpdir}"
+        return 1
+    fi
+    (cd "${tmpdir}/acme.sh-${tag}" && ./acme.sh --install)
+    rc=$?
+    rm -rf "${tmpdir}"
+    return ${rc}
+}
+
+# Guard for the recursive delete in uninstall (audit L-24):
+# xui_folder comes from the XUI_MAIN_FOLDER environment variable, so
+# refuse to rm -rf anything that is not a plausible install
+# directory - an absolute path with at least two components and no
+# ".." - instead of trusting the environment blindly.
+check_xui_folder_safe() {
+    if [[ ! "${xui_folder}" =~ ^/[^/]+(/[^/]+)+$ ]] || [[ "${xui_folder}" == *".."* ]]; then
+        LOGE "Refusing to operate on suspicious XUI_MAIN_FOLDER: ${xui_folder}"
+        exit 1
+    fi
+}
+
 install() {
-    bash <(curl -Ls https://raw.githubusercontent.com/yodit10124/3x-ui/main/install.sh)
+    run_release_script "install.sh"
     if [[ $? == 0 ]]; then
         if [[ $# == 0 ]]; then
             start
@@ -127,7 +212,7 @@ update() {
         fi
         return 0
     fi
-    bash <(curl -Ls https://raw.githubusercontent.com/yodit10124/3x-ui/main/update.sh)
+    run_release_script "update.sh"
     if [[ $? == 0 ]]; then
         LOGI "Update is complete, Panel has automatically restarted "
         before_show_menu
@@ -145,17 +230,43 @@ update_menu() {
         return 0
     fi
 
-    curl -fLRo /usr/bin/x-ui https://raw.githubusercontent.com/yodit10124/3x-ui/main/x-ui.sh
-    chmod +x ${xui_folder}/x-ui.sh
-    chmod +x /usr/bin/x-ui
-
-    if [[ $? == 0 ]]; then
+    if fetch_menu_script; then
         echo -e "${green}Update successful. The panel has automatically restarted.${plain}"
         exit 0
     else
         echo -e "${red}Failed to update the menu.${plain}"
         return 1
     fi
+}
+
+# Fetch the menu script from the installed release's tag, not the
+# rolling main branch (audit M-4), so the menu always matches the
+# installed panel version. If the installed version cannot be
+# determined, fall back to the latest release tag; if that fails
+# too, leave /usr/bin/x-ui untouched. The download lands in a temp
+# file and is syntax-checked before it replaces the live menu.
+fetch_menu_script() {
+    local version tag tmp
+    version=$(${xui_folder}/x-ui -v 2> /dev/null)
+    tag="v${version}"
+    if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+        echo -e "${yellow}Could not determine the installed version; using the latest release instead.${plain}"
+        tag=$(latest_release_tag)
+        if [[ $? -ne 0 || -z "$tag" ]]; then
+            echo -e "${red}Failed to resolve a release tag; menu not updated.${plain}"
+            return 1
+        fi
+    fi
+    tmp=$(mktemp) || return 1
+    if ! curl -fL --max-time 60 -o "$tmp" "https://raw.githubusercontent.com/yodit10124/3x-ui/${tag}/x-ui.sh" || ! bash -n "$tmp"; then
+        echo -e "${red}Failed to download the menu script (${tag}); menu not updated.${plain}"
+        rm -f "$tmp"
+        return 1
+    fi
+    mv -f "$tmp" /usr/bin/x-ui
+    chmod +x ${xui_folder}/x-ui.sh
+    chmod +x /usr/bin/x-ui
+    return 0
 }
 
 legacy_version() {
@@ -204,6 +315,7 @@ uninstall() {
         systemctl reset-failed
     fi
 
+    check_xui_folder_safe
     rm /etc/x-ui/ -rf
     rm ${xui_folder}/ -rf
 
@@ -608,14 +720,12 @@ enable_bbr() {
 }
 
 update_shell() {
-    curl -fLRo /usr/bin/x-ui -z /usr/bin/x-ui https://github.com/yodit10124/3x-ui/raw/main/x-ui.sh
-    if [[ $? != 0 ]]; then
-        echo ""
-        LOGE "Failed to download script, Please check whether the machine can connect Github"
+    if fetch_menu_script; then
+        LOGI "Upgrade script succeeded, Please rerun the script"
         before_show_menu
     else
-        chmod +x /usr/bin/x-ui
-        LOGI "Upgrade script succeeded, Please rerun the script"
+        echo ""
+        LOGE "Failed to download script, Please check whether the machine can connect Github"
         before_show_menu
     fi
 }
@@ -1043,7 +1153,7 @@ install_acme() {
     LOGI "Installing acme.sh..."
     cd ~ || return 1 # Ensure you can change to the home directory
 
-    curl -s https://get.acme.sh | sh
+    install_acme_from_github
     if [ $? -ne 0 ]; then
         LOGE "Installation of acme.sh failed."
         return 1
@@ -1729,8 +1839,23 @@ run_speedtest() {
                 return 1
             else
                 echo "Installing Speedtest using $pkg_manager..."
-                curl -s $speedtest_install_script | bash
-                $pkg_manager install -y speedtest
+                # Download the packagecloud repo setup script to a
+                # file first (audit M-4) instead of piping curl into
+                # bash: HTTP errors fail here instead of executing an
+                # error page, and what ran is inspectable on disk.
+                # No hash is pinned - packagecloud may change the
+                # script at any time and a stale pin would just break
+                # this menu entry until someone updated it by hand.
+                local tmp_script
+                tmp_script=$(mktemp) || return 1
+                if curl -fsSL --max-time 60 -o "$tmp_script" "$speedtest_install_script" && bash "$tmp_script"; then
+                    rm -f "$tmp_script"
+                    $pkg_manager install -y speedtest
+                else
+                    rm -f "$tmp_script"
+                    echo "Error: Failed to set up the Speedtest repository. You may need to install Speedtest manually."
+                    return 1
+                fi
             fi
         fi
     fi
