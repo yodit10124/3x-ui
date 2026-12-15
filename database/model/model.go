@@ -2,7 +2,7 @@
 package model
 
 import (
-	"fmt"
+	"encoding/json"
 	"regexp"
 	"time"
 
@@ -155,9 +155,13 @@ func (i *Inbound) GenXrayInboundConfig() *xray.InboundConfig {
 	if listen == "" {
 		listen = "0.0.0.0"
 	}
-	listen = fmt.Sprintf("\"%v\"", listen)
+	// Marshal instead of quoting by hand (L-12, 2026-12-15 audit): a
+	// listen value containing a quote would otherwise break out of the
+	// JSON string and inject arbitrary fields into the merged runtime
+	// config's inbounds array. Marshaling a string cannot fail.
+	listenJSON, _ := json.Marshal(listen)
 	return &xray.InboundConfig{
-		Listen:         json_util.RawMessage(listen),
+		Listen:         json_util.RawMessage(listenJSON),
 		Port:           i.Port,
 		Protocol:       string(i.Protocol),
 		Settings:       json_util.RawMessage(i.Settings),

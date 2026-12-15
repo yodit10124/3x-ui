@@ -97,6 +97,24 @@ func TestValidateXrayTemplateConfig(t *testing.T) {
 		{"freedom no settings", `{"outbounds": [{"tag": "direct", "protocol": "freedom"}]}`, false},
 		{"non-freedom outbound untouched", `{"outbounds": [{"tag": "x", "protocol": "blackhole", "settings": {}}]}`, false},
 
+		// M-2 (2026-12-15 audit): "direct" is Xray's alias for freedom
+		// and gets the same redirect check; outbound protocols are
+		// allowlisted to the loader's registered names.
+		{"direct alias redirect set", `{"outbounds": [{"tag": "d2", "protocol": "direct", "settings": {"redirect": "127.0.0.1:2053"}}]}`, true},
+		{"direct alias redirect empty", `{"outbounds": [{"tag": "d2", "protocol": "direct", "settings": {"redirect": ""}}]}`, false},
+		{"direct alias no settings", `{"outbounds": [{"tag": "d2", "protocol": "direct"}]}`, false},
+		{"DIRECT uppercase redirect set", `{"outbounds": [{"tag": "d2", "protocol": "DIRECT", "settings": {"redirect": "127.0.0.1:2053"}}]}`, true},
+		{"block alias allowed", `{"outbounds": [{"tag": "b", "protocol": "block", "settings": {}}]}`, false},
+		{"all loader protocols allowed", `{"outbounds": [{"tag": "a", "protocol": "vmess"}, {"tag": "b", "protocol": "vless"}, {"tag": "c", "protocol": "trojan"}, {"tag": "d", "protocol": "shadowsocks"}, {"tag": "e", "protocol": "socks"}, {"tag": "f", "protocol": "http"}, {"tag": "g", "protocol": "wireguard"}, {"tag": "h", "protocol": "hysteria"}, {"tag": "i", "protocol": "dns"}]}`, false},
+		{"unknown outbound protocol", `{"outbounds": [{"tag": "x", "protocol": "tun"}]}`, true},
+		{"empty outbound protocol", `{"outbounds": [{"tag": "x"}]}`, true},
+		{"outbound protocol with spaces", `{"outbounds": [{"tag": "x", "protocol": " freedom "}]}`, true},
+
+		// L-11 (2026-12-15 audit): duplicate api inbounds keep a fixed
+		// template port on the second one.
+		{"duplicate api inbounds", `{"inbounds": [{"tag": "api", "listen": "127.0.0.1", "port": 62789, "protocol": "tunnel", "settings": {"address": "127.0.0.1"}}, {"tag": "api", "listen": "127.0.0.1", "port": 62790, "protocol": "tunnel", "settings": {"address": "127.0.0.1"}}]}`, true},
+		{"api plus other inbound", `{"inbounds": [{"tag": "api", "listen": "127.0.0.1", "port": 62789, "protocol": "tunnel", "settings": {"address": "127.0.0.1"}}, {"tag": "vless-in", "listen": "0.0.0.0", "port": 443, "protocol": "vless"}]}`, false},
+
 		// H-1: loopback outbound must not target the api inbound.
 		{"loopback to api", `{"outbounds": [{"tag": "lb", "protocol": "loopback", "settings": {"inboundTag": "api"}}]}`, true},
 		{"loopback to API case-insensitive", `{"outbounds": [{"tag": "lb", "protocol": "loopback", "settings": {"inboundTag": "API"}}]}`, true},
@@ -181,6 +199,9 @@ func TestValidateXrayRuntimeConfig(t *testing.T) {
 		`{"api": {"tag": "mgmt"}}`,
 		`{"routing": {"rules": [{"type": "field", "domain": ["example.com"], "outboundTag": "api"}]}}`,
 		`{"routing": {"balancers": [{"tag": "b1", "selector": ["api"]}]}}`,
+		`{"outbounds": [{"tag": "d2", "protocol": "direct", "settings": {"redirect": "127.0.0.1:2053"}}]}`,
+		`{"outbounds": [{"tag": "x", "protocol": "tun"}]}`,
+		`{"inbounds": [{"tag": "api", "listen": "127.0.0.1", "port": 62789}, {"tag": "api", "listen": "127.0.0.1", "port": 62790}]}`,
 	} {
 		if err := ValidateXrayRuntimeConfig(cfg); err == nil {
 			t.Errorf("runtime check should reject: %s", cfg)

@@ -21,12 +21,20 @@ import (
 //   - log.access / log.error must be inside the panel log folder
 //     (ValidateXrayLogPaths, H1 / CVE-2026-55477).
 //   - an "api" inbound must listen on a loopback address; an empty listen
-//     is rejected too, because Xray treats empty as 0.0.0.0.
+//     is rejected too, because Xray treats empty as 0.0.0.0. At most one
+//     api inbound may exist: the runtime only moves the first one to the
+//     per-start ephemeral port, a second would keep its fixed template
+//     port as a known loopback gRPC entrance.
 //   - forwarding-class inbounds: dokodemo-door is rejected outright, and
 //     tunnel is only allowed for the built-in "api" inbound (the shipped
 //     default template uses tunnel for api). A retargeted api tunnel whose
 //     settings.address is not loopback is also rejected.
-//   - a freedom outbound with a non-empty settings.redirect is rejected.
+//   - outbound protocols are allowlisted to the names Xray's outbound
+//     loader registers (including the "direct"/"block" aliases), so a
+//     future dangerous protocol cannot slip in unchecked; anything else
+//     fails Xray startup anyway. A freedom outbound — under either its
+//     "freedom" name or the "direct" alias — with a non-empty
+//     settings.redirect is rejected.
 //   - a loopback outbound must not target the "api" inbound: it would
 //     re-dispatch unauthenticated proxy traffic straight into the
 //     unauthenticated Xray gRPC API (HandlerService), bypassing the
@@ -310,6 +318,32 @@ func ruleMatchesOnlyAPIInbound(raw json.RawMessage) bool {
 	return false
 }
 
+// allowedOutboundProtocols is every name Xray's outbound config loader
+// registers (infra/conf outboundConfigLoader), aliases included: "direct"
+// is freedom, "block" is blackhole. The loader lowercases the protocol
+// and does an exact table lookup, so anything outside this set fails
+// Xray startup anyway; rejecting it here (M-2, 2026-12-15 audit) keeps a
+// future Xray outbound protocol from passing unchecked until the panel
+// has reviewed it — the same trade-off as the inbound protocol
+// allowlist (L-4). The panel UI offers a subset of these; loopback and
+// the aliases only appear in hand-written templates.
+var allowedOutboundProtocols = map[string]bool{
+	"blackhole":   true,
+	"block":       true,
+	"direct":      true,
+	"dns":         true,
+	"freedom":     true,
+	"http":        true,
+	"hysteria":    true,
+	"loopback":    true,
+	"shadowsocks": true,
+	"socks":       true,
+	"trojan":      true,
+	"vless":       true,
+	"vmess":       true,
+	"wireguard":   true,
+}
+
 func validateXrayConfig(raw string, checkInboundProtocols bool) error {
 	var cfg xrayTemplateCheck
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
@@ -343,9 +377,21 @@ func validateXrayConfig(raw string, checkInboundProtocols bool) error {
 	// H-3: the api inbound exposes an unauthenticated gRPC API. It must
 	// bind loopback only; an empty listen is rejected because Xray treats
 	// empty as 0.0.0.0.
+	//
+	// L-11 (2026-12-15 audit): at most one api inbound. The runtime
+	// (xray.Process.effectiveConfig) rewrites only the first api
+	// inbound's port to the per-start ephemeral port; a second one would
+	// keep its fixed template port, a known loopback entrance to the
+	// gRPC API that defeats the ephemeral-port defence. Rejecting the
+	// duplicate here covers template save, DB import and runtime start.
+	apiInbounds := 0
 	for _, inbound := range cfg.Inbounds {
 		if inbound.Tag != "api" {
 			continue
+		}
+		apiInbounds++
+		if apiInbounds > 1 {
+			return fmt.Errorf("xray template must not contain more than one api inbound")
 		}
 		if !isLoopbackListen(inbound.Listen) {
 			return fmt.Errorf("xray api inbound must listen on 127.0.0.1 only, got %q", inbound.Listen)
@@ -384,6 +430,12 @@ func validateXrayConfig(raw string, checkInboundProtocols bool) error {
 	// H-7: a freedom outbound with redirect rewrites traffic to a fixed
 	// address. The shipped default has "redirect": "".
 	//
+	// M-2 (2026-12-15 audit): Xray registers "direct" as an alias for
+	// freedom, so checking only the "freedom" name let
+	// {"protocol":"direct","settings":{"redirect":...}} through. Both
+	// names get the redirect check, and the protocol allowlist above
+	// closes the alias class as a whole.
+	//
 	// H-1: a loopback outbound re-dispatches traffic into another
 	// inbound by tag. Pointing it at the "api" inbound hands any
 	// unauthenticated proxy user the unauthenticated Xray gRPC API
@@ -393,8 +445,11 @@ func validateXrayConfig(raw string, checkInboundProtocols bool) error {
 	// loopback outbound whose target cannot be verified (unparseable or
 	// missing settings) is rejected too, fail closed.
 	for _, outbound := range cfg.Outbounds {
+		if !allowedOutboundProtocols[strings.ToLower(outbound.Protocol)] {
+			return fmt.Errorf("xray outbound (tag %q) uses unsupported protocol %q", outbound.Tag, outbound.Protocol)
+		}
 		switch {
-		case strings.EqualFold(outbound.Protocol, "freedom"):
+		case strings.EqualFold(outbound.Protocol, "freedom") || strings.EqualFold(outbound.Protocol, "direct"):
 			if len(outbound.Settings) == 0 {
 				continue
 			}
@@ -402,10 +457,10 @@ func validateXrayConfig(raw string, checkInboundProtocols bool) error {
 				Redirect string `json:"redirect"`
 			}
 			if err := json.Unmarshal(outbound.Settings, &settings); err != nil {
-				return fmt.Errorf("xray freedom outbound has invalid settings: %w", err)
+				return fmt.Errorf("xray %s outbound has invalid settings: %w", outbound.Protocol, err)
 			}
 			if strings.TrimSpace(settings.Redirect) != "" {
-				return fmt.Errorf("xray freedom outbound must not set redirect (got %q)", settings.Redirect)
+				return fmt.Errorf("xray %s outbound must not set redirect (got %q)", outbound.Protocol, settings.Redirect)
 			}
 		case strings.EqualFold(outbound.Protocol, "loopback"):
 			if len(outbound.Settings) == 0 {
