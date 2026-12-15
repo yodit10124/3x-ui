@@ -1,12 +1,15 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
+	"strings"
 	"sync"
-	"text/template"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mhsanaei/3x-ui/v2/logger"
+	"github.com/mhsanaei/3x-ui/v2/web/entity"
 	"github.com/mhsanaei/3x-ui/v2/web/service"
 	"github.com/mhsanaei/3x-ui/v2/web/session"
 	"github.com/mhsanaei/3x-ui/v2/web/websocket"
@@ -25,8 +28,7 @@ type LoginForm struct {
 type IndexController struct {
 	BaseController
 
-	settingService service.SettingService
-	userService    service.UserService
+	userService service.UserService
 }
 
 // NewIndexController creates a new IndexController and initializes its routes.
@@ -45,7 +47,12 @@ func (a *IndexController) initRouter(g *gin.RouterGroup) {
 	g.POST("/logout", a.logout)
 
 	g.POST("/login", a.login)
-	g.POST("/getTwoFactorEnable", a.getTwoFactorEnable)
+	// L-3 (2026-12-15 audit): there is deliberately no
+	// /getTwoFactorEnable endpoint anymore. It let anyone who could
+	// reach the login page learn whether 2FA is enabled. The login
+	// handler now reports "two-factor code required" only after the
+	// password has been verified (see service.ErrTwoFactorRequired),
+	// and the login page shows the code field in response to that.
 }
 
 // index handles the root route, redirecting logged-in users to the panel or showing the login page.
@@ -80,13 +87,28 @@ type loginAttempt struct {
 var (
 	loginAttemptsMu sync.Mutex
 	loginAttempts   = map[string]*loginAttempt{}
+	// lastLoginAttemptsCleanup throttles cleanupLoginAttempts (L-4,
+	// 2026-12-15 audit).
+	lastLoginAttemptsCleanup time.Time
 )
 
-// cleanupLoginAttempts drops expired entries. Callers must hold
-// loginAttemptsMu. Without this, random keys (previously: random
-// X-Forwarded-For values; now: random source IPs) would grow the map
-// without bound for the lifetime of the process.
+// loginAttemptsCleanupInterval bounds how often the attempts map is
+// swept. Entries only need to disappear eventually (they are inert once
+// expired: isLoginLocked checks the lock expiry and recordLoginFailure
+// resets a stale failure count), so sweeping on every attempt just
+// turned a distributed failure flood into an O(n) scan per request.
+const loginAttemptsCleanupInterval = time.Minute
+
+// cleanupLoginAttempts drops expired entries, at most once per
+// loginAttemptsCleanupInterval. Callers must hold loginAttemptsMu.
+// Without this, random keys (previously: random X-Forwarded-For
+// values; now: random source IPs) would grow the map without bound
+// for the lifetime of the process.
 func cleanupLoginAttempts(now time.Time) {
+	if now.Sub(lastLoginAttemptsCleanup) < loginAttemptsCleanupInterval {
+		return
+	}
+	lastLoginAttemptsCleanup = now
 	for ip, a := range loginAttempts {
 		if !a.lockedUntil.IsZero() && now.Before(a.lockedUntil) {
 			continue
@@ -117,6 +139,15 @@ func recordLoginFailure(ip string) {
 		a = &loginAttempt{}
 		loginAttempts[ip] = a
 	}
+	// A failure count whose window has fully expired starts over.
+	// This used to be guaranteed by cleanupLoginAttempts deleting the
+	// entry first, but cleanup is throttled now (L-4), so the expiry
+	// is enforced per entry here instead.
+	now := time.Now()
+	if !a.lastSeen.IsZero() && now.Sub(a.lastSeen) >= loginLockDuration && !now.Before(a.lockedUntil) {
+		a.failures = 0
+		a.lockedUntil = time.Time{}
+	}
 	a.failures++
 	a.lastSeen = time.Now()
 	if a.failures >= maxLoginFailures {
@@ -129,6 +160,32 @@ func resetLoginFailures(ip string) {
 	loginAttemptsMu.Lock()
 	defer loginAttemptsMu.Unlock()
 	delete(loginAttempts, ip)
+}
+
+// sanitizeLogUsername makes a submitted username safe to write to the
+// log (L-19, 2026-12-15 audit): control characters (above all CR/LF,
+// which would let an unauthenticated attacker forge whole log lines,
+// e.g. a fake "logged in successfully" record) are stripped, and the
+// result is truncated so a huge username cannot bloat the log file.
+// HTML-escaping, which was used here before, does neither.
+func sanitizeLogUsername(username string) string {
+	const maxLogUsernameBytes = 128
+	var b strings.Builder
+	for _, r := range username {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	s := b.String()
+	if len(s) > maxLogUsernameBytes {
+		s = s[:maxLogUsernameBytes]
+		// Do not leave a split multi-byte rune at the cut.
+		for !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
+	}
+	return s
 }
 
 // login handles user authentication and session creation.
@@ -154,13 +211,30 @@ func (a *IndexController) login(c *gin.Context) {
 		return
 	}
 
-	user, _ := a.userService.CheckUser(form.Username, form.Password, form.TwoFactorCode)
-	safeUser := template.HTMLEscapeString(form.Username)
+	user, err := a.userService.CheckUser(form.Username, form.Password, form.TwoFactorCode)
+	safeUser := sanitizeLogUsername(form.Username)
 
 	if user == nil {
 		// H5: never log or forward the submitted password, not even escaped.
 		logger.Warningf("failed login attempt for username: \"%s\", IP: \"%s\"", safeUser, getRemoteIp(c))
+		// Every failure counts toward the lockout, including a
+		// correct password with a missing/wrong 2FA code: otherwise
+		// a stolen password could brute-force the 6-digit code
+		// without limit.
 		recordLoginFailure(getRemoteIp(c))
+
+		if errors.Is(err, service.ErrTwoFactorRequired) {
+			// L-3: the password was correct, so telling the login
+			// page to ask for a 2FA code leaks nothing to anyone
+			// who does not already know the password. This replaces
+			// the old unauthenticated /getTwoFactorEnable probe.
+			c.JSON(http.StatusOK, entity.Msg{
+				Success: false,
+				Msg:     "Two-factor authentication code required.",
+				Obj:     gin.H{"twoFactorRequired": true},
+			})
+			return
+		}
 
 		pureJsonMsg(c, http.StatusOK, false, I18nWeb(c, "pages.login.toasts.wrongUsernameOrPassword"))
 		return
@@ -187,7 +261,7 @@ func (a *IndexController) logout(c *gin.Context) {
 	user := session.GetLoginUser(c)
 	sessionID := session.GetSessionID(c)
 	if user != nil {
-		logger.Infof("%s logged out successfully", user.Username)
+		logger.Infof("%s logged out successfully", sanitizeLogUsername(user.Username))
 	}
 	if err := session.ClearSession(c); err != nil {
 		logger.Warning("Unable to clear session on logout:", err)
@@ -203,12 +277,4 @@ func (a *IndexController) logout(c *gin.Context) {
 		}
 	}
 	c.Redirect(http.StatusTemporaryRedirect, c.GetString("base_path"))
-}
-
-// getTwoFactorEnable retrieves the current status of two-factor authentication.
-func (a *IndexController) getTwoFactorEnable(c *gin.Context) {
-	status, err := a.settingService.GetTwoFactorEnable()
-	if err == nil {
-		jsonObj(c, status, nil)
-	}
 }

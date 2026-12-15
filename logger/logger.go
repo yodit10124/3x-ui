@@ -20,9 +20,16 @@ const (
 	timeFormat       = "2006/01/02 15:04:05" // Log timestamp format
 )
 
+// maxLogFileSize bounds the log file (L-19, 2026-12-15 audit): when a
+// write would grow it past this size it is rotated to "<name>.1"
+// (replacing the previous rotation) and a fresh file is started, so a
+// long-running panel — or a flood of failed-login lines — cannot fill
+// the disk. It is a var so tests can shrink it.
+var maxLogFileSize int64 = 10 * 1024 * 1024
+
 var (
 	logger  *logging.Logger
-	logFile *os.File
+	logFile *rotatingFileWriter
 
 	// loggerMu guards logger, logFile and logBuffer. Log calls come from
 	// many goroutines (the WebSocket hub, request handlers, cron jobs),
@@ -41,7 +48,9 @@ var (
 )
 
 // InitLogger initializes dual logging backends: console/syslog and file.
-// Console logging uses the specified level, file logging always uses DEBUG level.
+// Both use the specified level (the configured log level main passes in).
+// The file backend used to be pinned to DEBUG (L-19, 2026-12-15 audit),
+// which wrote debug detail to disk regardless of the operator's setting.
 func InitLogger(level logging.Level) {
 	loggerMu.Lock()
 	defer loggerMu.Unlock()
@@ -55,10 +64,10 @@ func InitLogger(level logging.Level) {
 		backends = append(backends, leveledBackend)
 	}
 
-	// File backend with DEBUG level for comprehensive logging
+	// File backend at the same configured level as the console.
 	if fileBackend := initFileBackend(); fileBackend != nil {
 		leveledBackend := logging.AddModuleLevel(fileBackend)
-		leveledBackend.SetLevel(logging.DEBUG, "x-ui")
+		leveledBackend.SetLevel(level, "x-ui")
 		backends = append(backends, leveledBackend)
 	}
 
@@ -113,10 +122,74 @@ func initFileBackend() logging.Backend {
 	if logFile != nil {
 		_ = logFile.Close()
 	}
-	logFile = file
+	logFile = &rotatingFileWriter{path: logPath, file: file}
 
-	backend := logging.NewLogBackend(file, "", 0)
+	backend := logging.NewLogBackend(logFile, "", 0)
 	return logging.NewBackendFormatter(backend, newFormatter(true))
+}
+
+// rotatingFileWriter is the log file with size-based rotation (L-19):
+// when a write would grow the file past maxLogFileSize, the current
+// file is renamed to "<path>.1" (replacing any previous rotation) and
+// a fresh file is opened. One rotated generation is kept, so disk use
+// stays bounded at roughly twice maxLogFileSize.
+//
+// Write and Close are mutex-guarded: log calls already serialise on
+// loggerMu, but the writer does not rely on that.
+type rotatingFileWriter struct {
+	mu   sync.Mutex
+	path string
+	file *os.File
+	size int64
+}
+
+func (w *rotatingFileWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return 0, os.ErrClosed
+	}
+	if w.size > 0 && w.size+int64(len(p)) > maxLogFileSize {
+		w.rotateLocked()
+	}
+	n, err := w.file.Write(p)
+	w.size += int64(n)
+	return n, err
+}
+
+// rotateLocked moves the current file to "<path>.1" and opens a fresh
+// one. On any failure it falls back to appending to the original path
+// so logging continues; the size counter restarts either way, which
+// bounds how often rotation is retried. Callers must hold w.mu.
+func (w *rotatingFileWriter) rotateLocked() {
+	_ = w.file.Close()
+	if err := os.Rename(w.path, w.path+".1"); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to rotate log file %s: %v\n", w.path, err)
+	}
+	file, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o660)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to reopen log file %s after rotation: %v\n", w.path, err)
+		// Last resort: keep writing to the rotated file rather than
+		// losing log output entirely.
+		file, err = os.OpenFile(w.path+".1", os.O_WRONLY|os.O_APPEND, 0o660)
+		if err != nil {
+			w.file = nil
+			return
+		}
+	}
+	w.file = file
+	w.size = 0
+}
+
+func (w *rotatingFileWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return nil
+	}
+	err := w.file.Close()
+	w.file = nil
+	return err
 }
 
 // newFormatter creates a log formatter with optional timestamp.

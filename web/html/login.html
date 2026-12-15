@@ -121,9 +121,19 @@
       lang: "",
       animationStarted: false
     },
-    async mounted() {
+    mounted() {
       this.lang = LanguageManager.getLanguage();
-      this.twoFactorEnable = await this.getTwoFactorEnable();
+      // The login page no longer probes whether 2FA is enabled (that
+      // endpoint leaked it to unauthenticated visitors). The code
+      // field appears when the login response asks for it, which the
+      // server only does after the password has been verified.
+      this.loadingStates.fetched = true;
+      this.$nextTick(() => {
+        if (!this.animationStarted) {
+          this.animationStarted = true;
+          this.initHeadline();
+        }
+      });
     },
     methods: {
       async login() {
@@ -131,22 +141,14 @@
         const msg = await HttpUtil.post('/login', this.user);
         if (msg.success) {
           location.href = basePath + 'panel/';
+        } else if (msg.obj && msg.obj.twoFactorRequired) {
+          this.twoFactorEnable = true;
+          this.$nextTick(() => {
+            const input = document.querySelector('input[name="twoFactorCode"]');
+            if (input) input.focus();
+          });
         }
         this.loadingStates.spinning = false;
-      },
-      async getTwoFactorEnable() {
-        const msg = await HttpUtil.post('/getTwoFactorEnable');
-        if (msg.success) {
-          this.twoFactorEnable = msg.obj;
-          this.loadingStates.fetched = true;
-          this.$nextTick(() => {
-            if (!this.animationStarted) {
-              this.animationStarted = true;
-              this.initHeadline();
-            }
-          });
-          return msg.obj;
-        }
       },
       initHeadline() {
         const animationDelay = 2000;

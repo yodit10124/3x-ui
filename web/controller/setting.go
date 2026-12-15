@@ -88,11 +88,25 @@ func (a *SettingController) updateUser(c *gin.Context) {
 		jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifySettings"), err)
 		return
 	}
+	// L-2 (2026-12-15 audit): the old-password check had no rate
+	// limit, so a stolen session could guess the old password online
+	// at bcrypt speed and then change it (which also disables 2FA).
+	// Reuse the login lockout mechanism under a separate key: the
+	// same 5-failures/15-minutes budget applies, but exhausting it
+	// locks only password changes from this IP, not logins, and a
+	// login lockout does not block a legitimate password change.
+	rateLimitKey := "updateUser:" + getRemoteIp(c)
+	if isLoginLocked(rateLimitKey) {
+		jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifyUserError"), errors.New("too many failed attempts, please try again later"))
+		return
+	}
 	user := session.GetLoginUser(c)
 	if user.Username != form.OldUsername || !crypto.CheckPasswordHash(user.Password, form.OldPassword) {
+		recordLoginFailure(rateLimitKey)
 		jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifyUserError"), errors.New(I18nWeb(c, "pages.settings.toasts.originalUserPassIncorrect")))
 		return
 	}
+	resetLoginFailures(rateLimitKey)
 	if form.NewUsername == "" || form.NewPassword == "" {
 		jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifyUserError"), errors.New(I18nWeb(c, "pages.settings.toasts.userPassMustBeNotEmpty")))
 		return

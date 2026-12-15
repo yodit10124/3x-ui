@@ -1,7 +1,10 @@
 package service
 
 import (
+	"crypto/subtle"
 	"errors"
+	"sync"
+	"time"
 
 	"github.com/mhsanaei/3x-ui/v2/database"
 	"github.com/mhsanaei/3x-ui/v2/database/model"
@@ -34,6 +37,39 @@ func (s *UserService) GetFirstUser() (*model.User, error) {
 	return user, nil
 }
 
+// ErrTwoFactorRequired is returned by CheckUser when the username and
+// password are correct but two-factor authentication is enabled and the
+// supplied code is missing or wrong (L-3, 2026-12-15 audit). It is only
+// ever returned after the password has been verified, so revealing it to
+// the caller does not leak whether 2FA is enabled to anyone who does not
+// already know the password. The login handler turns it into a
+// "two-factor code required" response so the login page can show the
+// code field; every other credential failure stays generic.
+var ErrTwoFactorRequired = errors.New("two-factor code required")
+
+// dummyPasswordHash is a bcrypt hash of a throwaway password, computed
+// once at the same cost as real password hashes. CheckUser compares the
+// supplied password against it when the username does not exist, so the
+// response time does not reveal whether the username exists (L-1,
+// 2026-12-15 audit: previously a nonexistent user returned immediately
+// while an existing one paid a bcrypt comparison).
+var (
+	dummyPasswordHashOnce sync.Once
+	dummyPasswordHash     string
+)
+
+func checkDummyPassword(password string) {
+	dummyPasswordHashOnce.Do(func() {
+		hash, err := crypto.HashPasswordAsBcrypt("dummy-password-for-timing-equalization")
+		if err == nil {
+			dummyPasswordHash = hash
+		}
+	})
+	if dummyPasswordHash != "" {
+		_ = crypto.CheckPasswordHash(dummyPasswordHash, password)
+	}
+}
+
 func (s *UserService) CheckUser(username string, password string, twoFactorCode string) (*model.User, error) {
 	db := database.GetDB()
 
@@ -44,6 +80,9 @@ func (s *UserService) CheckUser(username string, password string, twoFactorCode 
 		First(user).
 		Error
 	if err == gorm.ErrRecordNotFound {
+		// L-1: pay the same bcrypt cost as a wrong-password attempt
+		// against an existing user before answering.
+		checkDummyPassword(password)
 		return nil, errors.New("invalid credentials")
 	} else if err != nil {
 		logger.Warning("check user err:", err)
@@ -95,12 +134,64 @@ func (s *UserService) CheckUser(username string, password string, twoFactorCode 
 			return nil, err
 		}
 
-		if gotp.NewDefaultTOTP(twoFactorToken).Now() != twoFactorCode {
-			return nil, errors.New("invalid 2fa code")
+		if !verifyTOTP(twoFactorToken, twoFactorCode, time.Now()) {
+			// The password was correct, so it is safe (and necessary
+			// for the login page) to say a 2FA code is needed (L-3).
+			return nil, ErrTwoFactorRequired
 		}
 	}
 
 	return user, nil
+}
+
+// Replay protection for TOTP codes (L-5, 2026-12-15 audit): the counter
+// of the most recently accepted code is remembered in memory (the panel
+// has a single admin, so one slot is enough) and a code for that counter
+// or an earlier one is never accepted twice. The token is remembered
+// alongside so re-enrolling 2FA with a fresh secret does not inherit the
+// old secret's counter and lock the admin out of the first login.
+var (
+	totpMu          sync.Mutex
+	lastTOTPCounter int64 = -1
+	lastTOTPToken   string
+)
+
+// verifyTOTP checks a TOTP code against the previous, current and next
+// 30-second windows (L-5: the old check accepted only the exact current
+// window, so a small clock skew or a code typed across a window boundary
+// failed), comparing in constant time and refusing replays of an
+// already-accepted code.
+func verifyTOTP(token string, code string, now time.Time) bool {
+	if code == "" || token == "" {
+		return false
+	}
+	totp := gotp.NewDefaultTOTP(token)
+	counter := now.Unix() / 30
+	matched := int64(-1)
+	for _, c := range []int64{counter - 1, counter, counter + 1} {
+		// gotp's At takes a Unix timestamp and derives the counter as
+		// timestamp/30, so At(c*30) is the code for counter c. All
+		// three windows are always compared so the timing does not
+		// reveal which window matched.
+		expected := totp.At(c * 30)
+		if subtle.ConstantTimeCompare([]byte(expected), []byte(code)) == 1 {
+			matched = c
+		}
+	}
+	if matched < 0 {
+		return false
+	}
+	totpMu.Lock()
+	defer totpMu.Unlock()
+	if token != lastTOTPToken {
+		lastTOTPToken = token
+		lastTOTPCounter = -1
+	}
+	if matched <= lastTOTPCounter {
+		return false
+	}
+	lastTOTPCounter = matched
+	return true
 }
 
 // UpdateUser updates the username and password of a user and returns the
@@ -116,18 +207,9 @@ func (s *UserService) UpdateUser(id int, username string, password string) (stri
 		return "", err
 	}
 
-	// 2026-11-30, per Uty: do NOT force 2FA to stay enabled. A web
-	// password change disables two-factor authentication and clears
-	// its token (upstream behaviour; reverses the M-2 fix from the
-	// 2026-11-25 audit, which kept 2FA on across password changes).
 	twoFactorEnable, err := s.settingService.GetTwoFactorEnable()
 	if err != nil {
 		return "", err
-	}
-
-	if twoFactorEnable {
-		s.settingService.SetTwoFactorEnable(false)
-		s.settingService.SetTwoFactorToken("")
 	}
 
 	if err := db.Model(model.User{}).
@@ -135,6 +217,26 @@ func (s *UserService) UpdateUser(id int, username string, password string) (stri
 		Updates(map[string]any{"username": username, "password": hashedPassword}).
 		Error; err != nil {
 		return "", err
+	}
+
+	// 2026-11-30, per Uty: do NOT force 2FA to stay enabled. A web
+	// password change disables two-factor authentication and clears
+	// its token (upstream behaviour; reverses the M-2 fix from the
+	// 2026-11-25 audit, which kept 2FA on across password changes).
+	//
+	// L-6 (2026-12-15 audit): this runs only after the password update
+	// above has succeeded. Previously 2FA was disabled first and the
+	// setter errors were ignored, so a failed password update left
+	// 2FA silently off with its token cleared. Setter failures are
+	// now reported: the password has changed at this point, and the
+	// admin must know 2FA may still be enabled.
+	if twoFactorEnable {
+		if err := s.settingService.SetTwoFactorEnable(false); err != nil {
+			return "", err
+		}
+		if err := s.settingService.SetTwoFactorToken(""); err != nil {
+			return "", err
+		}
 	}
 	// M1: rotate the cookie-signing secret so old session cookies stop
 	// validating after the next restart (session revalidation in
