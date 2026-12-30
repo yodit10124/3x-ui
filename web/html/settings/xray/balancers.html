@@ -1,15 +1,9 @@
 {{define "settings/xray/balancers"}}
 <template v-if="balancersData.length > 0">
     <a-space direction="vertical" size="middle" :style="{ width: '100%' }">
-        <a-space direction="horizontal" size="middle" :style="{ flexWrap: 'wrap' }">
-            <a-button type="primary" icon="plus" @click="addBalancer()">
-                <span>{{ i18n "pages.xray.balancer.addBalancer"}}</span>
-            </a-button>
-            <a-input v-model.trim="balancerTestUrl" :style="{ width: isMobile ? '100%' : '420px' }"
-                placeholder='{{ i18n "pages.xray.balancer.testUrl" }}: https://www.google.com/generate_204'>
-                <a-icon slot="prefix" type="global"></a-icon>
-            </a-input>
-        </a-space>
+        <a-button type="primary" icon="plus" @click="addBalancer()">
+            <span>{{ i18n "pages.xray.balancer.addBalancer"}}</span>
+        </a-button>
         <a-table :columns="balancerColumns" bordered :row-key="r => r.key" :data-source="balancersData"
             :scroll="isMobile ? {} : { x: 200 }" :pagination="false" :indent-size="0"
             :locale='{ filterConfirm: `{{ i18n "confirm" }}`, filterReset: `{{ i18n "reset" }}` }'>
@@ -22,10 +16,6 @@
                         <a-menu-item @click="editBalancer(index)">
                             <a-icon type="edit"></a-icon>
                             <span>{{ i18n "edit" }}</span>
-                        </a-menu-item>
-                        <a-menu-item @click="testBalancer(index)">
-                            <a-icon type="thunderbolt"></a-icon>
-                            <span>{{ i18n "pages.xray.balancer.testBalancer"}}</span>
                         </a-menu-item>
                         <a-menu-item @click="deleteBalancer(index)">
                             <span :style="{ color: '#FF4D4F' }">
@@ -46,22 +36,33 @@
                 <a-tag class="info-large-tag" :style="{ margin: '1' }" v-for="sel in balancer.selector">[[ sel
                     ]]</a-tag>
             </template>
+            <template slot="testUrl" slot-scope="text, balancer, index">
+                <div :style="{ minWidth: isMobile ? '230px' : '340px' }">
+                    <a-space direction="horizontal" size="small" :style="{ display: 'flex' }">
+                        <a-input :value="getBalancerTestUrl(balancer.tag)" allow-clear
+                            :placeholder="outboundTestUrl"
+                            :disabled="isBalancerTesting(balancer.tag)"
+                            @change="setBalancerTestUrl(balancer.tag, $event.target.value)"
+                            @press-enter="testBalancer(index)">
+                            <a-icon slot="prefix" type="global"></a-icon>
+                        </a-input>
+                        <a-button type="primary" icon="thunderbolt"
+                            :loading="isBalancerTesting(balancer.tag)" @click="testBalancer(index)">
+                            <span>{{ i18n "pages.xray.balancer.testBalancer"}}</span>
+                        </a-button>
+                    </a-space>
+                    <div v-if="getBalancerTestState(balancer.tag)" :style="{ marginTop: '8px', textAlign: 'left' }">
+                        <span v-if="getBalancerTestState(balancer.tag).testing">{{ i18n "pages.xray.outbound.testing" }}</span>
+                        <span v-else-if="getBalancerTestState(balancer.tag).results.length === 0">{{ i18n "pages.xray.balancer.testNoOutbound" }}</span>
+                        <span v-else v-for="r in getBalancerTestState(balancer.tag).results" :key="r.tag" :style="{ marginRight: '12px' }">
+                            <a-tag :color="r.success ? 'green' : 'red'">[[ r.tag ]]</a-tag>
+                            <span v-if="r.success">[[ r.delay ]]ms ([[ r.statusCode ]])</span>
+                            <span v-else>[[ r.error ]]</span>
+                        </span>
+                    </div>
+                </div>
+            </template>
         </a-table>
-        <template v-for="(state, index) in balancerTestStates">
-            <a-alert v-if="state && (state.testing || state.results)" :key="'bt' + index" show-icon
-                :type="state.testing ? 'info' : (state.results.some(r => r.success) ? 'success' : 'error')"
-                :message="balancersData[index] ? balancersData[index].tag : ''">
-                <template slot="description">
-                    <span v-if="state.testing">{{ i18n "pages.xray.outbound.testing" }}</span>
-                    <span v-else-if="state.results.length === 0">{{ i18n "pages.xray.balancer.testNoOutbound" }}</span>
-                    <span v-else v-for="r in state.results" :key="r.tag" :style="{ marginRight: '14px' }">
-                        <a-tag :color="r.success ? 'green' : 'red'">[[ r.tag ]]</a-tag>
-                        <span v-if="r.success">[[ r.delay ]]ms ([[ r.statusCode ]])</span>
-                        <span v-else>[[ r.error ]]</span>
-                    </span>
-                </template>
-            </a-alert>
-        </template>
         <a-radio-group v-if="observatoryEnable || burstObservatoryEnable" v-model="obsSettings" @change="changeObsCode"
             button-style="solid" :size="isMobile ? 'small' : ''">
             <a-radio-button value="observatory" v-if="observatoryEnable">Observatory</a-radio-button>
