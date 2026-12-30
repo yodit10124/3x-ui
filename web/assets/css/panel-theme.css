@@ -752,10 +752,148 @@ html { scrollbar-gutter: stable; }
 .ant-layout-sider .ant-menu-item,
 .ant-layout-sider .ant-menu-submenu-title { transition: none !important; }
 
-/* Remove the left-to-right shine sweep (ma-bg-move in custom.min.css)
-   on the selected sidebar menu item. */
-.ant-menu:not(.ant-menu-horizontal) .ant-menu-item-selected {
+/* ============================================================
+ * 彻底禁用侧边栏扫光、移动渐变及相关动画
+ * 覆盖：
+ * - 普通侧栏、折叠侧栏、折叠触发器
+ * - 普通菜单、子菜单、弹出子菜单
+ * - 抽屉菜单、主题切换菜单项
+ * - selected / hover / focus / active 等所有状态
+ * - 所有后代元素及 ::before / ::after 伪元素
+ * ============================================================ */
+
+/* 1. 禁用菜单区域自身的动画和渐变 */
+:root body :is(
+    .ant-layout-sider,
+    .ant-layout-sider-children,
+    .ant-layout-sider-trigger,
+    .ant-layout-sider-zero-width-trigger,
+    .ant-menu:not(.ant-menu-horizontal),
+    .ant-menu-submenu-popup,
+    .ant-drawer .ant-menu,
+    .ant-drawer .ant-menu-submenu,
+    .ant-drawer .ant-menu-item
+) {
     animation: none !important;
+    -webkit-animation: none !important;
     background-image: none !important;
-    background-color: var(--pt-sider-active) !important;
+    background-position: 0 0 !important;
+    background-repeat: no-repeat !important;
+    background-size: auto !important;
+    transition: none !important;
+}
+
+/* 2. 禁用所有后代元素的动画、渐变和过渡
+ * 不限定状态，因此同时覆盖 hover / focus / active / selected
+ * 包括内部按钮、图标、链接和主题切换控件
+ */
+:root body :is(
+    .ant-layout-sider,
+    .ant-layout-sider-trigger,
+    .ant-layout-sider-zero-width-trigger,
+    .ant-menu:not(.ant-menu-horizontal),
+    .ant-menu-submenu-popup,
+    .ant-drawer .ant-menu
+) * {
+    animation: none !important;
+    -webkit-animation: none !important;
+    background-image: none !important;
+    background-position: 0 0 !important;
+    background-repeat: no-repeat !important;
+    background-size: auto !important;
+    transition: none !important;
+}
+
+/* 3. 禁用容器自身及所有后代的伪元素扫光
+ * 防止 wave-btn-tara 等通过伪元素实现的移动光效
+ */
+:root body :is(
+    .ant-layout-sider,
+    .ant-layout-sider-trigger,
+    .ant-layout-sider-zero-width-trigger,
+    .ant-menu:not(.ant-menu-horizontal),
+    .ant-menu-submenu-popup,
+    .ant-drawer .ant-menu
+)::before,
+:root body :is(
+    .ant-layout-sider,
+    .ant-layout-sider-trigger,
+    .ant-layout-sider-zero-width-trigger,
+    .ant-menu:not(.ant-menu-horizontal),
+    .ant-menu-submenu-popup,
+    .ant-drawer .ant-menu
+)::after,
+:root body :is(
+    .ant-layout-sider,
+    .ant-layout-sider-trigger,
+    .ant-layout-sider-zero-width-trigger,
+    .ant-menu:not(.ant-menu-horizontal),
+    .ant-menu-submenu-popup,
+    .ant-drawer .ant-menu
+) *::before,
+:root body :is(
+    .ant-layout-sider,
+    .ant-layout-sider-trigger,
+    .ant-layout-sider-zero-width-trigger,
+    .ant-menu:not(.ant-menu-horizontal),
+    .ant-menu-submenu-popup,
+    .ant-drawer .ant-menu
+) *::after {
+    animation: none !important;
+    -webkit-animation: none !important;
+    background-image: none !important;
+    background-position: 0 0 !important;
+    background-repeat: no-repeat !important;
+    background-size: auto !important;
+    transition: none !important;
+}
+
+/* 4. 直接覆盖原主题 ma-bg-move 扫光规则
+ * 显式覆盖交互状态，防止其他高优先级规则重新启用
+ */
+:root body .ant-menu:not(.ant-menu-horizontal)
+.ant-menu-item-selected,
+:root body .ant-menu:not(.ant-menu-horizontal)
+.ant-menu-item-selected:hover,
+:root body .ant-menu:not(.ant-menu-horizontal)
+.ant-menu-item-selected:focus,
+:root body .ant-menu:not(.ant-menu-horizontal)
+.ant-menu-item-selected:focus-visible,
+:root body .ant-menu:not(.ant-menu-horizontal)
+.ant-menu-item-selected:active,
+:root body .ant-menu:not(.ant-menu-horizontal)
+.ant-menu-item-selected.ant-menu-item-active,
+:root body .ant-layout-sider .ant-menu-item-selected,
+:root body .ant-drawer .ant-menu-item-selected,
+:root body .ant-menu-submenu-popup .ant-menu-item-selected {
+    animation: none !important;
+    -webkit-animation: none !important;
+    transition: none !important;
+    background-color: #008771 !important;
+    background-image: none !important;
+    background-position: 0 0 !important;
+    background-repeat: no-repeat !important;
+    background-size: auto !important;
+    color: #fff !important;
+    border-radius: 0.5rem !important;
+}
+
+/* 5. 锁定选中项内部文字、链接及图标颜色 */
+:root body :is(
+    .ant-layout-sider,
+    .ant-menu:not(.ant-menu-horizontal),
+    .ant-menu-submenu-popup,
+    .ant-drawer .ant-menu
+) .ant-menu-item-selected *,
+:root body :is(
+    .ant-layout-sider,
+    .ant-menu:not(.ant-menu-horizontal),
+    .ant-menu-submenu-popup,
+    .ant-drawer .ant-menu
+) .ant-menu-item-selected:hover * {
+    color: #fff !important;
+    background-image: none !important;
+    animation: none !important;
+    -webkit-animation: none !important;
+    transition: none !important;
 }
