@@ -1,18 +1,23 @@
 package service
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
-	"github.com/mhsanaei/3x-ui/v2/config"
-	"github.com/mhsanaei/3x-ui/v2/logger"
-	"github.com/mhsanaei/3x-ui/v2/util/common"
-	"github.com/mhsanaei/3x-ui/v2/util/random"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/mhsanaei/3x-ui/v2/config"
+	"github.com/mhsanaei/3x-ui/v2/logger"
+	"github.com/mhsanaei/3x-ui/v2/util/common"
+	"github.com/mhsanaei/3x-ui/v2/util/random"
 )
 
 // IsValidGeofileName validates that the filename is safe for geofile operations.
@@ -54,6 +59,241 @@ var geofileDownloadTimeout = 10 * time.Minute
 // It is a var so tests can lower it.
 var geofileDownloadMaxBytes int64 = defaultGeoMaxFileSizeMB * 1024 * 1024
 
+// geofileChecksumMaxBytes caps a SHA-256 sidecar response.
+// A normal sha256sum entry is well under 256 bytes.
+const geofileChecksumMaxBytes int64 = 4 * 1024
+
+// geofileSkipChecksumForTest is nil in production: every newly
+// downloaded built-in Geo file must pass checksum verification.
+// Tests may install a predicate for legacy local HTTP fixtures
+// that do not serve checksum sidecars.
+var geofileSkipChecksumForTest func(*url.URL) bool
+
+// geofileChecksumURL derives the SHA-256 sidecar URL for the exact
+// release from which the data was downloaded.
+//
+// GitHub's latest/download URL redirects to a tagged release URL,
+// which may redirect again to a signed CDN URL. The CDN URL cannot
+// be reused for a different asset, and requesting latest/download
+// again could select a newer release.
+//
+// Walk the redirect chain backwards and accept only a tagged URL
+// belonging to the original repository and asset. Never fall back
+// to latest when the release tag cannot be determined.
+func geofileChecksumURL(original *url.URL, resp *http.Response) (string, error) {
+	if original == nil {
+		return "", fmt.Errorf("missing original Geofile URL")
+	}
+
+	asset := path.Base(original.Path)
+	if asset == "" || asset == "." || asset == "/" {
+		return "", fmt.Errorf("invalid Geofile asset path: %q", original.Path)
+	}
+
+	const latestMarker = "/releases/latest/download/"
+	const releaseMarker = "/releases/download/"
+
+	escapedPath := original.EscapedPath()
+	escapedAsset := url.PathEscape(asset)
+
+	// Direct asset URLs, including local HTTP test fixtures,
+	// use a sibling checksum file at the original asset URL.
+	if !strings.Contains(escapedPath, latestMarker) {
+		checksumURL := *original
+		checksumURL.Path += ".sha256sum"
+		if checksumURL.RawPath != "" {
+			checksumURL.RawPath += ".sha256sum"
+		}
+		checksumURL.Fragment = ""
+		checksumURL.RawFragment = ""
+		return checksumURL.String(), nil
+	}
+
+	repository, suffix, ok := strings.Cut(escapedPath, latestMarker)
+	if !ok || repository == "" || suffix != escapedAsset {
+		return "", fmt.Errorf("invalid latest Geofile release URL: %s", original.String())
+	}
+
+	releasePrefix := repository + releaseMarker
+	assetSuffix := "/" + escapedAsset
+
+	if resp == nil {
+		return "", fmt.Errorf("missing Geofile download response")
+	}
+
+	// Each redirected request retains the response that caused
+	// the redirect in Request.Response.
+	for req := resp.Request; req != nil; {
+		u := req.URL
+		if u != nil &&
+			strings.EqualFold(u.Scheme, original.Scheme) &&
+			strings.EqualFold(u.Host, original.Host) &&
+			u.User == nil {
+
+			candidatePath := u.EscapedPath()
+
+			if strings.HasPrefix(candidatePath, releasePrefix) &&
+				strings.HasSuffix(candidatePath, assetSuffix) {
+
+				tag := strings.TrimPrefix(candidatePath, releasePrefix)
+				tag = strings.TrimSuffix(tag, assetSuffix)
+
+				// A tag is one URL path segment. Encoded slashes
+				// inside a tag remain encoded in EscapedPath.
+				if tag != "" &&
+					tag != "." &&
+					tag != ".." &&
+					!strings.Contains(tag, "/") &&
+					candidatePath == releasePrefix+tag+assetSuffix {
+
+					checksumURL := *u
+					checksumURL.Path += ".sha256sum"
+					if checksumURL.RawPath != "" {
+						checksumURL.RawPath += ".sha256sum"
+					}
+
+					// Query parameters and fragments from the data
+					// asset must not be reused for its sidecar.
+					checksumURL.RawQuery = ""
+					checksumURL.ForceQuery = false
+					checksumURL.Fragment = ""
+					checksumURL.RawFragment = ""
+
+					return checksumURL.String(), nil
+				}
+			}
+		}
+
+		if req.Response == nil {
+			break
+		}
+		req = req.Response.Request
+	}
+
+	return "", fmt.Errorf(
+		"could not determine tagged release URL for Geofile %s",
+		original.String(),
+	)
+}
+
+// parseGeofileChecksum parses a single sha256sum entry and verifies
+// that it belongs to the upstream asset, not the local destination.
+//
+// Supported examples:
+//
+//	<64 hex characters>  geoip.dat
+//	<64 hex characters>  release/geoip.dat
+//	<64 hex characters> *geoip.dat
+func parseGeofileChecksum(data []byte, asset string) (string, error) {
+	fields := strings.Fields(string(data))
+	if len(fields) != 2 {
+		return "", fmt.Errorf("invalid SHA-256 checksum format for %s", asset)
+	}
+
+	digest := fields[0]
+	if len(digest) != sha256.Size*2 {
+		return "", fmt.Errorf("invalid SHA-256 checksum length for %s", asset)
+	}
+
+	if _, err := hex.DecodeString(digest); err != nil {
+		return "", fmt.Errorf("invalid SHA-256 checksum encoding for %s: %w", asset, err)
+	}
+
+	// sha256sum uses '*' to indicate binary mode. Some upstreams
+	// also include a release/ directory prefix in the filename.
+	filename := strings.TrimPrefix(fields[1], "*")
+	if filename == "" || path.Base(filename) != asset {
+		return "", fmt.Errorf(
+			"SHA-256 checksum filename mismatch: expected %q, got %q",
+			asset, filename,
+		)
+	}
+
+	return strings.ToLower(digest), nil
+}
+
+// verifyGeofileChecksum downloads and validates the SHA-256 sidecar
+// for a newly downloaded built-in Geo file. Failure to obtain or
+// validate the checksum is fatal: there is no unverified fallback.
+func verifyGeofileChecksum(
+	client *http.Client,
+	original *url.URL,
+	resp *http.Response,
+	actualDigest string,
+) error {
+	checksumURL, err := geofileChecksumURL(original, resp)
+	if err != nil {
+		return err
+	}
+
+	asset := path.Base(original.Path)
+
+	req, err := http.NewRequest(http.MethodGet, checksumURL, nil)
+	if err != nil {
+		return fmt.Errorf(
+			"failed to create SHA-256 checksum request for %s: %w",
+			asset, err,
+		)
+	}
+
+	checksumResp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf(
+			"failed to download SHA-256 checksum for %s: %w",
+			asset, err,
+		)
+	}
+	defer checksumResp.Body.Close()
+
+	if checksumResp.StatusCode != http.StatusOK {
+		return fmt.Errorf(
+			"failed to download SHA-256 checksum for %s: received status code %d",
+			asset, checksumResp.StatusCode,
+		)
+	}
+
+	if checksumResp.ContentLength > geofileChecksumMaxBytes {
+		return fmt.Errorf(
+			"SHA-256 checksum file for %s is too large: Content-Length %d exceeds limit %d",
+			asset, checksumResp.ContentLength, geofileChecksumMaxBytes,
+		)
+	}
+
+	// Enforce the limit even when Content-Length is missing or
+	// the response uses chunked transfer encoding.
+	data, err := io.ReadAll(io.LimitReader(
+		checksumResp.Body,
+		geofileChecksumMaxBytes+1,
+	))
+	if err != nil {
+		return fmt.Errorf(
+			"failed to read SHA-256 checksum for %s: %w",
+			asset, err,
+		)
+	}
+
+	if int64(len(data)) > geofileChecksumMaxBytes {
+		return fmt.Errorf(
+			"SHA-256 checksum file for %s is too large: exceeds limit %d bytes",
+			asset, geofileChecksumMaxBytes,
+		)
+	}
+
+	expectedDigest, err := parseGeofileChecksum(data, asset)
+	if err != nil {
+		return err
+	}
+
+	if actualDigest != expectedDigest {
+		return fmt.Errorf(
+			"SHA-256 checksum mismatch for %s: expected %s, got %s",
+			asset, expectedDigest, actualDigest,
+		)
+	}
+
+	return nil
+}
+
 // preparedGeofile is one built-in Geo file downloaded to a
 // temporary file but not yet put in place (L-16). Splitting the
 // download from the commit lets UpdateGeofile fetch every file
@@ -70,56 +310,79 @@ type preparedGeofile struct {
 }
 
 // prepareGeofileDownload downloads one geofile to a temporary file
-// in the destination directory. It never touches the live file: a
-// 404, a network failure mid-download, or a write error leaves the
-// old file, which Xray still references, exactly as it was. The
-// caller must either commit or discard the result.
+// in the destination directory and verifies its SHA-256 checksum
+// before making it available for commit.
+//
+// It never touches the live file: a download failure, write error,
+// missing checksum, malformed checksum or digest mismatch leaves
+// the old file exactly as it was. A 304 requires no verification
+// because no new file is downloaded.
+//
+// The caller must either commit or discard the result.
 func prepareGeofileDownload(url, destPath string) (*preparedGeofile, error) {
-	var req *http.Request
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
-		return nil, common.NewErrorf("Failed to create HTTP request for %s: %v", url, err)
+		return nil, common.NewErrorf(
+			"Failed to create HTTP request for %s: %v",
+			url, err,
+		)
 	}
 
 	if fileInfo, err := os.Stat(destPath); err == nil {
 		if localFileModTime := fileInfo.ModTime(); !localFileModTime.IsZero() {
-			req.Header.Set("If-Modified-Since", localFileModTime.UTC().Format(http.TimeFormat))
+			req.Header.Set(
+				"If-Modified-Since",
+				localFileModTime.UTC().Format(http.TimeFormat),
+			)
 		}
 	}
 
 	client := &http.Client{Timeout: geofileDownloadTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, common.NewErrorf("Failed to download Geofile from %s: %v", url, err)
+		return nil, common.NewErrorf(
+			"Failed to download Geofile from %s: %v",
+			url, err,
+		)
 	}
 	defer resp.Body.Close()
 
 	prepared := &preparedGeofile{destPath: destPath}
 
-	// Parse Last-Modified header from server
+	// Parse Last-Modified header from server.
 	if serverModTimeStr := resp.Header.Get("Last-Modified"); serverModTimeStr != "" {
 		parsedTime, err := time.Parse(http.TimeFormat, serverModTimeStr)
 		if err != nil {
-			logger.Warningf("Failed to parse Last-Modified header for %s: %v", url, err)
+			logger.Warningf(
+				"Failed to parse Last-Modified header for %s: %v",
+				url, err,
+			)
 		} else {
 			prepared.serverModTime = parsedTime
 		}
 	}
 
-	// Handle 304 Not Modified: nothing to commit but the mtime sync.
+	// Handle 304 Not Modified: nothing to commit but the mtime
+	// sync. No new data was received, so no checksum is needed.
 	if resp.StatusCode == http.StatusNotModified {
 		return prepared, nil
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, common.NewErrorf("Failed to download Geofile from %s: received status code %d", url, resp.StatusCode)
+		return nil, common.NewErrorf(
+			"Failed to download Geofile from %s: received status code %d",
+			url, resp.StatusCode,
+		)
 	}
 
-	// M-5: refuse an oversized file before downloading it; the
-	// LimitReader below is the hard limit for chunked responses
+	// M-5: reject an oversized file before downloading it. The
+	// LimitReader below also enforces the limit for responses
 	// that carry no Content-Length.
 	if resp.ContentLength > geofileDownloadMaxBytes {
-		return nil, common.NewErrorf("Failed to download Geofile from %s: file too large: Content-Length %d exceeds limit %d", url, resp.ContentLength, geofileDownloadMaxBytes)
+		return nil, common.NewErrorf(
+			"Failed to download Geofile from %s: file too large: Content-Length %d exceeds limit %d",
+			url, resp.ContentLength, geofileDownloadMaxBytes,
+		)
 	}
 
 	// The temporary file name is unique per download so a
@@ -127,26 +390,79 @@ func prepareGeofileDownload(url, destPath string) (*preparedGeofile, error) {
 	tmpPath := destPath + ".tmp-" + random.Seq(8)
 	file, err := os.Create(tmpPath)
 	if err != nil {
-		return nil, common.NewErrorf("Failed to create Geofile %s: %v", destPath, err)
+		return nil, common.NewErrorf(
+			"Failed to create Geofile %s: %v",
+			destPath, err,
+		)
 	}
-	// M-5: cap the body; a response larger than the cap is refused
-	// instead of being written to disk unbounded. Copying one byte
-	// past the limit makes the overflow detectable.
-	written, err := io.Copy(file, io.LimitReader(resp.Body, geofileDownloadMaxBytes+1))
+
+	// Remove the temporary file on every failure, including a
+	// missing, malformed or mismatched checksum. Ownership passes
+	// to preparedGeofile only after successful verification.
+	keepTemp := false
+	defer func() {
+		if !keepTemp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	// Compute SHA-256 over exactly the bytes written to the
+	// temporary file, without reading the file a second time.
+	hasher := sha256.New()
+
+	// M-5: copying one byte beyond the limit makes an oversized
+	// chunked response detectable.
+	written, err := io.Copy(
+		io.MultiWriter(file, hasher),
+		io.LimitReader(resp.Body, geofileDownloadMaxBytes+1),
+	)
 	closeErr := file.Close()
+
 	if err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, common.NewErrorf("Failed to save Geofile %s: %v", destPath, err)
+		return nil, common.NewErrorf(
+			"Failed to save Geofile %s: %v",
+			destPath, err,
+		)
 	}
+
 	if closeErr != nil {
-		_ = os.Remove(tmpPath)
-		return nil, common.NewErrorf("Failed to save Geofile %s: %v", destPath, closeErr)
+		return nil, common.NewErrorf(
+			"Failed to save Geofile %s: %v",
+			destPath, closeErr,
+		)
 	}
+
 	if written > geofileDownloadMaxBytes {
-		_ = os.Remove(tmpPath)
-		return nil, common.NewErrorf("Failed to save Geofile %s: file too large: exceeds limit %d bytes", destPath, geofileDownloadMaxBytes)
+		return nil, common.NewErrorf(
+			"Failed to save Geofile %s: file too large: exceeds limit %d bytes",
+			destPath, geofileDownloadMaxBytes,
+		)
 	}
+
+	// Production always verifies newly downloaded files. The
+	// optional predicate is installed only by local test fixtures.
+	skipChecksum := geofileSkipChecksumForTest != nil &&
+		geofileSkipChecksumForTest(req.URL)
+
+	if !skipChecksum {
+		actualDigest := hex.EncodeToString(hasher.Sum(nil))
+
+		if err := verifyGeofileChecksum(
+			client,
+			req.URL,
+			resp,
+			actualDigest,
+		); err != nil {
+			return nil, common.NewErrorf(
+				"Failed to verify Geofile from %s: %v",
+				url, err,
+			)
+		}
+	}
+
 	prepared.tmpPath = tmpPath
+	keepTemp = true
+
 	return prepared, nil
 }
 
