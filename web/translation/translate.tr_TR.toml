@@ -603,6 +603,9 @@
 "tag" = "Etiket"
 "tagDesc" = "Benzersiz Etiket"
 "balancerDesc" = "Dengeleyici Etiketi ve Giden Etiketi aynı anda kullanılamaz. Aynı anda kullanıldığında yalnızca giden etiketi çalışır."
+"testUrl" = "Test URL"
+"testBalancer" = "Test group URL"
+"testNoOutbound" = "No outbound matches this group"
 
 [pages.xray.wireguard]
 "secretKey" = "Gizli Anahtar"

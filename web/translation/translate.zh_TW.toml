@@ -604,6 +604,9 @@
 "tag" = "標籤"
 "tagDesc" = "唯一標籤"
 "balancerDesc" = "無法同時使用 balancerTag 和 outboundTag。如果同時使用，則只有 outboundTag 會生效。"
+"testUrl" = "測試網址"
+"testBalancer" = "測試分組網址"
+"testNoOutbound" = "該分組沒有匹配的出站"
 
 [pages.xray.wireguard]
 "secretKey" = "金鑰"

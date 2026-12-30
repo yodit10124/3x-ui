@@ -603,6 +603,9 @@
 "tag" = "Тег"
 "tagDesc" = "Унікальний тег"
 "balancerDesc" = "Неможливо використовувати balancerTag і outboundTag одночасно. Якщо використовувати одночасно, працюватиме лише outboundTag."
+"testUrl" = "Test URL"
+"testBalancer" = "Test group URL"
+"testNoOutbound" = "No outbound matches this group"
 
 [pages.xray.wireguard]
 "secretKey" = "Приватний ключ"

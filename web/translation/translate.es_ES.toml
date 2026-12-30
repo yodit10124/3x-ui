@@ -603,6 +603,9 @@
 "tag" = "Etiqueta"
 "tagDesc" = "etiqueta única"
 "balancerDesc" = "No es posible utilizar balancerTag y outboundTag al mismo tiempo. Si se utilizan al mismo tiempo, sólo funcionará outboundTag."
+"testUrl" = "Test URL"
+"testBalancer" = "Test group URL"
+"testNoOutbound" = "No outbound matches this group"
 
 [pages.xray.wireguard]
 "secretKey" = "Llave secreta"

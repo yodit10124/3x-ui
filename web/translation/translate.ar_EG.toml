@@ -603,6 +603,9 @@
 "tag" = "تاج"
 "tagDesc" = "تاج فريد"
 "balancerDesc" = "ماينفعش تستخدم balancerTag و outboundTag مع بعض. لو اتستخدموا مع بعض، outboundTag هو اللي هيشتغل."
+"testUrl" = "Test URL"
+"testBalancer" = "Test group URL"
+"testNoOutbound" = "No outbound matches this group"
 
 [pages.xray.wireguard]
 "secretKey" = "المفتاح السري"

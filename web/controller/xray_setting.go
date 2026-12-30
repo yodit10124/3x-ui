@@ -40,6 +40,7 @@ func (a *XraySettingController) initRouter(g *gin.RouterGroup) {
 	g.POST("/update", a.updateSetting)
 	g.POST("/resetOutboundsTraffic", a.resetOutboundsTraffic)
 	g.POST("/testOutbound", a.testOutbound)
+	g.POST("/testBalancer", a.testBalancer)
 }
 
 // getXraySetting retrieves the Xray configuration template, inbound tags, and outbound test URL.
@@ -215,4 +216,22 @@ func (a *XraySettingController) testOutbound(c *gin.Context) {
 	}
 
 	jsonObj(c, result, nil)
+}
+
+// testBalancer tests every outbound matched by a balancer's selectors
+// against a URL the admin specifies for this test.
+func (a *XraySettingController) testBalancer(c *gin.Context) {
+	selectors := c.PostForm("selectors")
+	allOutbounds := c.PostForm("allOutbounds")
+	testURL := c.PostForm("testUrl")
+	if selectors == "" || allOutbounds == "" {
+		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), common.NewError("selectors and allOutbounds are required"))
+		return
+	}
+	results, err := a.OutboundService.TestBalancerURL(selectors, allOutbounds, testURL)
+	if err != nil {
+		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
+		return
+	}
+	jsonObj(c, results, nil)
 }

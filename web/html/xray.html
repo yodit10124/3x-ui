@@ -251,6 +251,8 @@
       clientReverseTags: [],
       outboundsTraffic: [],
       outboundTestStates: {}, // Track testing state and results for each outbound
+      balancerTestUrl: '',
+      balancerTestStates: {},
       saveBtnDisable: true,
       refreshing: false,
       restartResult: '',
@@ -531,6 +533,7 @@
           this.clientReverseTags = result.clientReverseTags || [];
           this.outboundTestUrl = result.outboundTestUrl || 'https://www.google.com/generate_204';
           this.oldOutboundTestUrl = this.outboundTestUrl;
+          if (!this.balancerTestUrl) this.balancerTestUrl = this.outboundTestUrl;
           this.saveBtnDisable = true;
         }
       },
@@ -908,6 +911,31 @@
         });
         if (msg.success) {
           await this.refreshOutboundTraffic();
+        }
+      },
+      async testBalancer(index) {
+        const balancer = this.balancersData[index];
+        if (!balancer) return;
+        this.$set(this.balancerTestStates, index, { testing: true, results: null });
+        try {
+          const msg = await HttpUtil.post("/panel/xray/testBalancer", {
+            selectors: JSON.stringify(balancer.selector || []),
+            allOutbounds: JSON.stringify(this.templateSettings.outbounds || []),
+            testUrl: this.balancerTestUrl || ''
+          });
+          if (msg.success) {
+            this.$set(this.balancerTestStates, index, { testing: false, results: msg.obj || [] });
+          } else {
+            this.$set(this.balancerTestStates, index, {
+              testing: false,
+              results: [{ tag: balancer.tag, success: false, error: msg.msg || 'error' }]
+            });
+          }
+        } catch (error) {
+          this.$set(this.balancerTestStates, index, {
+            testing: false,
+            results: [{ tag: balancer.tag, success: false, error: error.message }]
+          });
         }
       },
       addBalancer() {

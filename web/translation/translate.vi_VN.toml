@@ -603,6 +603,9 @@
 "tag" = "Thẻ"
 "tagDesc" = "thẻ duy nhất"
 "balancerDesc" = "Không thể sử dụng balancerTag và outboundTag cùng một lúc. Nếu sử dụng cùng lúc thì chỉ outboundTag mới hoạt động."
+"testUrl" = "Test URL"
+"testBalancer" = "Test group URL"
+"testNoOutbound" = "No outbound matches this group"
 
 [pages.xray.wireguard]
 "secretKey" = "Khoá bí mật"

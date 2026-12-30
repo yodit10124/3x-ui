@@ -751,3 +751,11 @@ html { scrollbar-gutter: stable; }
 .ant-layout-sider .ant-menu,
 .ant-layout-sider .ant-menu-item,
 .ant-layout-sider .ant-menu-submenu-title { transition: none !important; }
+
+/* Remove the left-to-right shine sweep (ma-bg-move in custom.min.css)
+   on the selected sidebar menu item. */
+.ant-menu:not(.ant-menu-horizontal) .ant-menu-item-selected {
+    animation: none !important;
+    background-image: none !important;
+    background-color: var(--pt-sider-active) !important;
+}
