@@ -603,9 +603,10 @@
 "tag" = "Menandai"
 "tagDesc" = "Label Unik"
 "balancerDesc" = "BalancerTag dan outboundTag tidak dapat digunakan secara bersamaan. Jika digunakan secara bersamaan, hanya outboundTag yang akan berfungsi."
-"testUrl" = "Test URL"
+"testUrl" = "Probe URL"
 "testBalancer" = "Test group URL"
 "testNoOutbound" = "No outbound matches this group"
+"probeHint" = "Saved as the Observatory probe URL. With the leastPing strategy, routing automatically picks the lowest-latency outbound. Xray has one global probe URL; with multiple groups the last saved wins."
 
 [pages.xray.wireguard]
 "secretKey" = "Kunci Rahasia"

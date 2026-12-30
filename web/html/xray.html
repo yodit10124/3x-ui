@@ -949,6 +949,7 @@
             newTemplateSettings.routing.balancers.push(tmpBalancer);
             this.templateSettings = newTemplateSettings;
             this.updateObservatorySelectors();
+            this.applyBalancerProbeUrl(balancerModal.testUrl);
             balancerModal.close();
             this.changeObsCode();
           },
@@ -999,11 +1000,23 @@
             }
             this.templateSettings = newTemplateSettings;
             this.updateObservatorySelectors();
+            this.applyBalancerProbeUrl(balancerModal.testUrl);
             balancerModal.close();
             this.changeObsCode();
           },
           isEdit: true
         });
+      },
+      applyBalancerProbeUrl(url) {
+        const probeUrl = (url || '').trim();
+        if (!probeUrl) return;
+        const settings = this.templateSettings;
+        if (settings.observatory) settings.observatory.probeURL = probeUrl;
+        if (settings.burstObservatory && settings.burstObservatory.pingConfig) {
+          settings.burstObservatory.pingConfig.destination = probeUrl;
+        }
+        this.templateSettings = settings;
+        this.changeObsCode();
       },
       updateObservatorySelectors() {
         newTemplateSettings = this.templateSettings;

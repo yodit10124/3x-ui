@@ -604,9 +604,10 @@
 "tag" = "標籤"
 "tagDesc" = "唯一標籤"
 "balancerDesc" = "無法同時使用 balancerTag 和 outboundTag。如果同時使用，則只有 outboundTag 會生效。"
-"testUrl" = "測試網址"
+"testUrl" = "測活網址"
 "testBalancer" = "測試分組網址"
 "testNoOutbound" = "該分組沒有匹配的出站"
+"probeHint" = "儲存後作為 Observatory 測活地址，策略選 leastPing 時路由命中自動挑延遲最低的出站。Xray 只有一個全域測活地址，多個分組以最後儲存的為準。"
 
 [pages.xray.wireguard]
 "secretKey" = "金鑰"

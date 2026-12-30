@@ -42,6 +42,9 @@
                     <span>{{ i18n "pages.xray.balancer.testBalancer" }}</span>
                 </a-button>
             </a-space>
+            <div :style="{ marginTop: '6px', fontSize: '12px', opacity: 0.75, lineHeight: '1.5' }">
+                {{ i18n "pages.xray.balancer.probeHint" }}
+            </div>
             <div v-if="balancerModal.testResults" :style="{ marginTop: '8px', lineHeight: '1.8' }">
                 <span v-if="balancerModal.testResults.length === 0">{{ i18n "pages.xray.balancer.testNoOutbound" }}</span>
                 <span v-else v-for="r in balancerModal.testResults" :key="r.tag" :style="{ marginRight: '12px' }">
@@ -113,6 +116,9 @@
             this.testing = false;
             try {
                 this.testUrl = isEdit ? (localStorage.getItem('3x-ui:balancer-test-url:' + balancer.tag) || '') : '';
+                if (!this.testUrl && app.templateSettings.observatory) {
+                    this.testUrl = app.templateSettings.observatory.probeURL || '';
+                }
             } catch (e) { this.testUrl = ''; }
             this.balancerTags = balancerTags.filter((tag) => tag != balancer.tag);
             this.outboundTags = app.templateSettings.outbounds.filter((o) => !ObjectUtil.isEmpty(o.tag)).map(obj =>
