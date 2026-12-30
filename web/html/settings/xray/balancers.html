@@ -36,32 +36,6 @@
                 <a-tag class="info-large-tag" :style="{ margin: '1' }" v-for="sel in balancer.selector">[[ sel
                     ]]</a-tag>
             </template>
-            <template slot="testUrl" slot-scope="text, balancer, index">
-                <div :style="{ minWidth: isMobile ? '230px' : '340px' }">
-                    <a-space direction="horizontal" size="small" :style="{ display: 'flex' }">
-                        <a-input :value="getBalancerTestUrl(balancer.tag)" allow-clear
-                            :placeholder="outboundTestUrl"
-                            :disabled="isBalancerTesting(balancer.tag)"
-                            @change="setBalancerTestUrl(balancer.tag, $event.target.value)"
-                            @press-enter="testBalancer(index)">
-                            <a-icon slot="prefix" type="global"></a-icon>
-                        </a-input>
-                        <a-button type="primary" icon="thunderbolt"
-                            :loading="isBalancerTesting(balancer.tag)" @click="testBalancer(index)">
-                            <span>{{ i18n "pages.xray.balancer.testBalancer"}}</span>
-                        </a-button>
-                    </a-space>
-                    <div v-if="getBalancerTestState(balancer.tag)" :style="{ marginTop: '8px', textAlign: 'left' }">
-                        <span v-if="getBalancerTestState(balancer.tag).testing">{{ i18n "pages.xray.outbound.testing" }}</span>
-                        <span v-else-if="getBalancerTestState(balancer.tag).results.length === 0">{{ i18n "pages.xray.balancer.testNoOutbound" }}</span>
-                        <span v-else v-for="r in getBalancerTestState(balancer.tag).results" :key="r.tag" :style="{ marginRight: '12px' }">
-                            <a-tag :color="r.success ? 'green' : 'red'">[[ r.tag ]]</a-tag>
-                            <span v-if="r.success">[[ r.delay ]]ms ([[ r.statusCode ]])</span>
-                            <span v-else>[[ r.error ]]</span>
-                        </span>
-                    </div>
-                </div>
-            </template>
         </a-table>
         <a-radio-group v-if="observatoryEnable || burstObservatoryEnable" v-model="obsSettings" @change="changeObsCode"
             button-style="solid" :size="isMobile ? 'small' : ''">

@@ -31,7 +31,26 @@
                     ]]</a-select-option>
             </a-select>
         </a-form-item>
-        </table>
+        <a-form-item label='{{ i18n "pages.xray.balancer.testUrl" }}'>
+            <a-space direction="horizontal" size="small" :style="{ display: 'flex' }">
+                <a-input v-model.trim="balancerModal.testUrl" allow-clear
+                    placeholder="https://www.google.com/generate_204">
+                    <a-icon slot="prefix" type="global"></a-icon>
+                </a-input>
+                <a-button type="primary" icon="thunderbolt" :loading="balancerModal.testing"
+                    @click="balancerModal.test()">
+                    <span>{{ i18n "pages.xray.balancer.testBalancer" }}</span>
+                </a-button>
+            </a-space>
+            <div v-if="balancerModal.testResults" :style="{ marginTop: '8px', lineHeight: '1.8' }">
+                <span v-if="balancerModal.testResults.length === 0">{{ i18n "pages.xray.balancer.testNoOutbound" }}</span>
+                <span v-else v-for="r in balancerModal.testResults" :key="r.tag" :style="{ marginRight: '12px' }">
+                    <a-tag :color="r.success ? 'green' : 'red'">[[ r.tag ]]</a-tag>
+                    <span v-if="r.success">[[ r.delay ]]ms ([[ r.statusCode ]])</span>
+                    <span v-else>[[ r.error ]]</span>
+                </span>
+            </div>
+        </a-form-item>
     </a-form>
 </a-modal>
 <script>
@@ -50,6 +69,9 @@
             selector: [],
             fallbackTag: ''
         },
+        testUrl: '',
+        testing: false,
+        testResults: null,
         outboundTags: [],
         balancerTags: [],
         ok() {
@@ -58,6 +80,11 @@
                 return;
             }
             balancerModal.emptySelector = false;
+            try {
+                const key = '3x-ui:balancer-test-url:' + balancerModal.balancer.tag;
+                if (balancerModal.testUrl) localStorage.setItem(key, balancerModal.testUrl);
+                else localStorage.removeItem(key);
+            } catch (e) {}
             ObjectUtil.execute(balancerModal.confirm, balancerModal.balancer);
         },
         show({
@@ -82,6 +109,11 @@
                     fallbackTag: ''
                 };
             }
+            this.testResults = null;
+            this.testing = false;
+            try {
+                this.testUrl = isEdit ? (localStorage.getItem('3x-ui:balancer-test-url:' + balancer.tag) || '') : '';
+            } catch (e) { this.testUrl = ''; }
             this.balancerTags = balancerTags.filter((tag) => tag != balancer.tag);
             this.outboundTags = app.templateSettings.outbounds.filter((o) => !ObjectUtil.isEmpty(o.tag)).map(obj =>
                 obj.tag);
@@ -95,6 +127,23 @@
         },
         loading(loading = true) {
             this.confirmLoading = loading;
+        },
+        async test() {
+            if (balancerModal.balancer.selector.length == 0) {
+                balancerModal.emptySelector = true;
+                return;
+            }
+            balancerModal.testing = true;
+            balancerModal.testResults = null;
+            try {
+                balancerModal.testResults = await app.probeBalancer(
+                    balancerModal.balancer.selector, balancerModal.testUrl);
+            } catch (error) {
+                balancerModal.testResults = [{
+                    tag: balancerModal.balancer.tag || '-', success: false, error: error.message
+                }];
+            }
+            balancerModal.testing = false;
         },
         check() {
             if (this.balancer.tag == '' || this.balancerTags.includes(this.balancer.tag)) {

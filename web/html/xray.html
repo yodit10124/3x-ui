@@ -174,14 +174,6 @@
         customRender: 'selector'
       }
     },
-    {
-      title: '{{ i18n "pages.xray.balancer.testUrl"}}',
-      align: 'center',
-      width: 220,
-      scopedSlots: {
-        customRender: 'testUrl'
-      }
-    },
   ];
 
   const dnsColumns = [{
@@ -259,8 +251,6 @@
       clientReverseTags: [],
       outboundsTraffic: [],
       outboundTestStates: {}, // Track testing state and results for each outbound
-      balancerTestUrls: {}, // per-balancer-tag test URL, persisted in localStorage
-      balancerTestStates: {},
       saveBtnDisable: true,
       refreshing: false,
       restartResult: '',
@@ -920,53 +910,14 @@
           await this.refreshOutboundTraffic();
         }
       },
-      getBalancerTestUrl(tag) {
-        const key = 'tag:' + tag;
-        if (Object.prototype.hasOwnProperty.call(this.balancerTestUrls, key)) {
-          return this.balancerTestUrls[key];
-        }
-        try {
-          return localStorage.getItem('3x-ui:balancer-test-url:' + tag) || '';
-        } catch (e) { return ''; }
-      },
-      setBalancerTestUrl(tag, value) {
-        const url = value == null ? '' : String(value);
-        this.$set(this.balancerTestUrls, 'tag:' + tag, url);
-        try {
-          if (url.trim()) localStorage.setItem('3x-ui:balancer-test-url:' + tag, url.trim());
-          else localStorage.removeItem('3x-ui:balancer-test-url:' + tag);
-        } catch (e) {}
-      },
-      getBalancerTestState(tag) {
-        return this.balancerTestStates['tag:' + tag] || null;
-      },
-      isBalancerTesting(tag) {
-        const state = this.getBalancerTestState(tag);
-        return !!(state && state.testing);
-      },
-      async testBalancer(index) {
-        const balancer = this.balancersData[index];
-        if (!balancer || this.isBalancerTesting(balancer.tag)) return;
-        const key = 'tag:' + balancer.tag;
-        const testUrl = (this.getBalancerTestUrl(balancer.tag) || '').trim() || this.outboundTestUrl;
-        this.$set(this.balancerTestStates, key, { testing: true, results: null });
-        try {
-          const msg = await HttpUtil.post("/panel/xray/testBalancer", {
-            selectors: JSON.stringify(balancer.selector || []),
-            allOutbounds: JSON.stringify(this.templateSettings.outbounds || []),
-            testUrl: testUrl
-          });
-          this.$set(this.balancerTestStates, key, {
-            testing: false,
-            results: msg.success ? (msg.obj || []) :
-              [{ tag: balancer.tag, success: false, error: msg.msg || 'error' }]
-          });
-        } catch (error) {
-          this.$set(this.balancerTestStates, key, {
-            testing: false,
-            results: [{ tag: balancer.tag, success: false, error: error.message }]
-          });
-        }
+      async probeBalancer(selector, testUrl) {
+        const msg = await HttpUtil.post("/panel/xray/testBalancer", {
+          selectors: JSON.stringify(selector || []),
+          allOutbounds: JSON.stringify(this.templateSettings.outbounds || []),
+          testUrl: (testUrl || '').trim() || this.outboundTestUrl
+        });
+        if (!msg.success) throw new Error(msg.msg || 'error');
+        return msg.obj || [];
       },
       addBalancer() {
         balancerModal.show({
