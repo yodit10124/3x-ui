@@ -39,10 +39,10 @@
     --pt-warning-soft: #fff8e9;
     --pt-info: #3478c8;
     --pt-info-soft: #eef6ff;
-    --pt-sider: linear-gradient(165deg, #142c38 0%, #102331 48%, #0c1928 100%);
+    --pt-sider: #102331;
     --pt-sider-text: #b7c8d3;
     --pt-sider-hover: rgba(255, 255, 255, .075);
-    --pt-sider-active: linear-gradient(110deg, #008771, #007563);
+    --pt-sider-active: #008771;
     --pt-header: rgba(255, 255, 255, .96);
     --pt-overlay: rgba(15, 30, 45, .42);
     --pt-scrollbar: #c4d0da;
@@ -96,10 +96,10 @@
     --pt-warning-soft: rgba(234, 173, 65, .12);
     --pt-info: #77b5ff;
     --pt-info-soft: rgba(79, 148, 236, .13);
-    --pt-sider: linear-gradient(165deg, #102634 0%, #0d1b2c 46%, #08111f 100%);
+    --pt-sider: #0d1b2c;
     --pt-sider-text: #afc1d5;
     --pt-sider-hover: rgba(255, 255, 255, .08);
-    --pt-sider-active: linear-gradient(110deg, #008771, #006d5c);
+    --pt-sider-active: #007563;
     --pt-header: rgba(21, 31, 49, .96);
     --pt-overlay: rgba(2, 8, 18, .68);
     --pt-scrollbar: #394b63;
@@ -194,7 +194,6 @@ a:active { color: var(--pt-primary-active); }
 
 .ant-layout .ant-layout-sider {
     background: var(--pt-sider);
-    box-shadow: 4px 0 24px rgba(9, 25, 40, .09);
 }
 .ant-layout-sider .ant-layout-sider-children { color: var(--pt-sider-text); }
 .ant-layout-sider .ant-menu,
@@ -209,7 +208,6 @@ a:active { color: var(--pt-primary-active); }
 .ant-layout-sider .ant-menu-submenu-title {
     color: var(--pt-sider-text);
     border-radius: var(--pt-radius-sm);
-    transition: color var(--pt-ease), background-color var(--pt-ease), box-shadow var(--pt-ease);
 }
 .ant-layout-sider .ant-menu-inline > .ant-menu-item,
 .ant-layout-sider .ant-menu-inline > .ant-menu-submenu > .ant-menu-submenu-title {
@@ -227,7 +225,6 @@ a:active { color: var(--pt-primary-active); }
 .ant-layout-sider .ant-menu .ant-menu-item-selected:hover {
     color: #ffffff;
     background: var(--pt-sider-active);
-    box-shadow: 0 4px 14px rgba(0, 135, 113, .22);
 }
 .ant-layout-sider .ant-menu-item-selected > a,
 .ant-layout-sider .ant-menu-item-selected > a:hover,
@@ -525,10 +522,14 @@ textarea.ant-input { line-height: 1.65; }
 .ant-table-small > .ant-table-content > .ant-table-body > table > .ant-table-thead > tr > th {
     background-color: var(--pt-surface-alt);
 }
-.ant-table-placeholder, .ant-empty-description {
+.ant-table-placeholder {
     color: var(--pt-text-muted);
     background: var(--pt-surface);
     border-color: var(--pt-border);
+}
+.ant-empty-description {
+    color: var(--pt-text-muted);
+    background: transparent;
 }
 .ant-table-fixed-left table, .ant-table-fixed-right table,
 .ant-table-row-expand-icon { background: var(--pt-surface); border-color: var(--pt-border); }
@@ -743,3 +744,10 @@ body:has(#login), #app:has(#login) {
         scroll-behavior: auto !important;
     }
 }
+/* Anti-flash (12zx review): reserve scrollbar space so the layout does
+   not shift when a scrollbar appears, and keep sidebar/menu free of
+   transition animation during full-page navigation. */
+html { scrollbar-gutter: stable; }
+.ant-layout-sider .ant-menu,
+.ant-layout-sider .ant-menu-item,
+.ant-layout-sider .ant-menu-submenu-title { transition: none !important; }

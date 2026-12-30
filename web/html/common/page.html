@@ -7,6 +7,14 @@
   <meta name="renderer" content="webkit">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="robots" content="noindex,nofollow">
+  <script>
+    // Paint the page background in the saved theme colour before CSS/Vue
+    // load, so sidebar navigation does not flash white between pages.
+    var dark = true;
+    try { dark = localStorage.getItem('dark-mode') !== 'false'; } catch (e) {}
+    document.documentElement.style.background = dark ? '#0a1626' : '#f3f6f9';
+    document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+  </script>
   <link rel="stylesheet" href="{{ .base_path }}assets/ant-design-vue/antd.min.css?{{ .cur_ver }}">
   <link rel="stylesheet" href="{{ .base_path }}assets/css/custom.min.css?{{ .cur_ver }}">
   <link rel="stylesheet" href="{{ .base_path }}assets/css/panel-theme.css?{{ .cur_ver }}">
