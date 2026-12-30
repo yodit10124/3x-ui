@@ -58,7 +58,7 @@
               </a-card>
             </a-col>
             <a-col>
-              <a-tabs default-active-key="tpl-basic" @change="(activeKey) => { this.changePage(activeKey); }"
+              <a-tabs default-active-key="{{ if .xray_tab }}{{ .xray_tab }}{{ else }}tpl-basic{{ end }}" @change="(activeKey) => { this.changePage(activeKey); }"
                 :class="themeSwitcher.currentTheme">
                 <a-tab-pane key="tpl-basic" :style="{ paddingTop: '20px' }">
                   <template #tab>
@@ -1245,6 +1245,9 @@
         this.showAlert = true;
       }
       await this.getXraySetting();
+      // Sidebar section pages (/panel/routing etc.) open on their tab;
+      // run the same per-tab setup a manual tab switch would.
+      {{ if .xray_tab }}this.changePage('{{ .xray_tab }}');{{ end }}
       await this.loadCustomGeoAliases();
       await this.getXrayResult();
       await this.getOutboundsTraffic();

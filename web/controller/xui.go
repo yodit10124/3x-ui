@@ -28,6 +28,12 @@ func (a *XUIController) initRouter(g *gin.RouterGroup) {
 	g.GET("/inbounds", a.inbounds)
 	g.GET("/settings", a.settings)
 	g.GET("/xray", a.xraySettings)
+	// Sidebar pages for the Xray sections that used to be tabs only:
+	// each renders the Xray page opened on its own section.
+	g.GET("/routing", a.xraySection("tpl-routing"))
+	g.GET("/outbounds", a.xraySection("tpl-outbound"))
+	g.GET("/balancers", a.xraySection("tpl-balancer"))
+	g.GET("/dns", a.xraySection("tpl-dns"))
 
 	a.settingController = NewSettingController(g)
 	a.xraySettingController = NewXraySettingController(g)
@@ -51,4 +57,12 @@ func (a *XUIController) settings(c *gin.Context) {
 // xraySettings renders the Xray settings page.
 func (a *XUIController) xraySettings(c *gin.Context) {
 	html(c, "xray.html", "pages.xray.title", nil)
+}
+
+// xraySection renders the Xray settings page opened on one section
+// (routing, outbounds, balancers or DNS) for its sidebar page.
+func (a *XUIController) xraySection(tab string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		html(c, "xray.html", "pages.xray.title", gin.H{"xray_tab": tab})
+	}
 }
