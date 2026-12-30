@@ -1,6 +1,6 @@
 {{define "settings/xray/balancers"}}
 <template v-if="balancersData.length > 0">
-    <a-space direction="vertical" size="middle" :style="{ width: '100%' }">
+    <a-space direction="vertical" size="middle">
         <a-button type="primary" icon="plus" @click="addBalancer()">
             <span>{{ i18n "pages.xray.balancer.addBalancer"}}</span>
         </a-button>

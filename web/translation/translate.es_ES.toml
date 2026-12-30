@@ -603,10 +603,6 @@
 "tag" = "Etiqueta"
 "tagDesc" = "etiqueta única"
 "balancerDesc" = "No es posible utilizar balancerTag y outboundTag al mismo tiempo. Si se utilizan al mismo tiempo, sólo funcionará outboundTag."
-"testUrl" = "Probe URL"
-"testBalancer" = "Test group URL"
-"testNoOutbound" = "No outbound matches this group"
-"probeHint" = "Saved as the Observatory probe URL. With the leastPing strategy, routing automatically picks the lowest-latency outbound. Xray has one global probe URL; with multiple groups the last saved wins."
 
 [pages.xray.wireguard]
 "secretKey" = "Llave secreta"

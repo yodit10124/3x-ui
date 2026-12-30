@@ -910,15 +910,6 @@
           await this.refreshOutboundTraffic();
         }
       },
-      async probeBalancer(selector, testUrl) {
-        const msg = await HttpUtil.post("/panel/xray/testBalancer", {
-          selectors: JSON.stringify(selector || []),
-          allOutbounds: JSON.stringify(this.templateSettings.outbounds || []),
-          testUrl: (testUrl || '').trim() || this.outboundTestUrl
-        });
-        if (!msg.success) throw new Error(msg.msg || 'error');
-        return msg.obj || [];
-      },
       addBalancer() {
         balancerModal.show({
           title: '{{ i18n "pages.xray.balancer.addBalancer"}}',
@@ -949,7 +940,6 @@
             newTemplateSettings.routing.balancers.push(tmpBalancer);
             this.templateSettings = newTemplateSettings;
             this.updateObservatorySelectors();
-            this.applyBalancerProbeUrl(balancerModal.testUrl);
             balancerModal.close();
             this.changeObsCode();
           },
@@ -1000,23 +990,11 @@
             }
             this.templateSettings = newTemplateSettings;
             this.updateObservatorySelectors();
-            this.applyBalancerProbeUrl(balancerModal.testUrl);
             balancerModal.close();
             this.changeObsCode();
           },
           isEdit: true
         });
-      },
-      applyBalancerProbeUrl(url) {
-        const probeUrl = (url || '').trim();
-        if (!probeUrl) return;
-        const settings = this.templateSettings;
-        if (settings.observatory) settings.observatory.probeURL = probeUrl;
-        if (settings.burstObservatory && settings.burstObservatory.pingConfig) {
-          settings.burstObservatory.pingConfig.destination = probeUrl;
-        }
-        this.templateSettings = settings;
-        this.changeObsCode();
       },
       updateObservatorySelectors() {
         newTemplateSettings = this.templateSettings;

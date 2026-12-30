@@ -603,10 +603,6 @@
 "tag" = "タグ"
 "tagDesc" = "一意のタグ"
 "balancerDesc" = "balancerTagとoutboundTagは同時に使用できません。同時に使用された場合、outboundTagのみが有効になります。"
-"testUrl" = "Probe URL"
-"testBalancer" = "Test group URL"
-"testNoOutbound" = "No outbound matches this group"
-"probeHint" = "Saved as the Observatory probe URL. With the leastPing strategy, routing automatically picks the lowest-latency outbound. Xray has one global probe URL; with multiple groups the last saved wins."
 
 [pages.xray.wireguard]
 "secretKey" = "シークレットキー"

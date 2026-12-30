@@ -603,10 +603,6 @@
 "tag" = "برچسب"
 "tagDesc" = "برچسب یگانه"
 "balancerDesc" = "امکان استفاده همزمان balancerTag و outboundTag باهم وجود ندارد. درصورت استفاده همزمان فقط outboundTag عمل خواهد کرد."
-"testUrl" = "Probe URL"
-"testBalancer" = "Test group URL"
-"testNoOutbound" = "No outbound matches this group"
-"probeHint" = "Saved as the Observatory probe URL. With the leastPing strategy, routing automatically picks the lowest-latency outbound. Xray has one global probe URL; with multiple groups the last saved wins."
 
 [pages.xray.wireguard]
 "secretKey" = "کلید شخصی"
