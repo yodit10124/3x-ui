@@ -58,51 +58,19 @@
               </a-card>
             </a-col>
             <a-col>
-              <a-tabs default-active-key="{{ if .xray_tab }}{{ .xray_tab }}{{ else }}tpl-basic{{ end }}" @change="(activeKey) => { this.changePage(activeKey); }"
-                :class="themeSwitcher.currentTheme">
-                <a-tab-pane key="tpl-basic" :style="{ paddingTop: '20px' }">
-                  <template #tab>
-                    <a-icon type="setting"></a-icon>
-                    <span>{{ i18n "pages.xray.basicTemplate"}}</span>
-                  </template>
-                  {{ template "settings/xray/basics" . }}
-                </a-tab-pane>
-                <a-tab-pane key="tpl-routing" :style="{ paddingTop: '20px' }">
-                  <template #tab>
-                    <a-icon type="swap"></a-icon>
-                    <span>{{ i18n "pages.xray.Routings"}}</span>
-                  </template>
-                  {{ template "settings/xray/routing" . }}
-                </a-tab-pane>
-                <a-tab-pane key="tpl-outbound" force-render="true">
-                  <template #tab>
-                    <a-icon type="upload"></a-icon>
-                    <span>{{ i18n "pages.xray.Outbounds"}}</span>
-                  </template>
-                  {{ template "settings/xray/outbounds" . }}
-                </a-tab-pane>
-                <a-tab-pane key="tpl-balancer" :style="{ paddingTop: '20px' }" force-render="true">
-                  <template #tab>
-                    <a-icon type="cluster"></a-icon>
-                    <span>{{ i18n "pages.xray.Balancers"}}</span>
-                  </template>
-                  {{ template "settings/xray/balancers" . }}
-                </a-tab-pane>
-                <a-tab-pane key="tpl-dns" :style="{ paddingTop: '20px' }" force-render="true">
-                  <template #tab>
-                    <a-icon type="database"></a-icon>
-                    <span>DNS</span>
-                  </template>
-                  {{ template "settings/xray/dns" . }}
-                </a-tab-pane>
-                <a-tab-pane key="tpl-advanced" force-render="true">
-                  <template #tab>
-                    <a-icon type="code"></a-icon>
-                    <span>{{ i18n "pages.xray.advancedTemplate"}}</span>
-                  </template>
-                  {{ template "settings/xray/advanced" . }}
-                </a-tab-pane>
-              </a-tabs>
+              {{ if eq .xray_tab "tpl-routing" }}
+              {{ template "settings/xray/routing" . }}
+              {{ else if eq .xray_tab "tpl-outbound" }}
+              {{ template "settings/xray/outbounds" . }}
+              {{ else if eq .xray_tab "tpl-balancer" }}
+              {{ template "settings/xray/balancers" . }}
+              {{ else if eq .xray_tab "tpl-dns" }}
+              {{ template "settings/xray/dns" . }}
+              {{ else if eq .xray_tab "tpl-advanced" }}
+              {{ template "settings/xray/advanced" . }}
+              {{ else }}
+              {{ template "settings/xray/basics" . }}
+              {{ end }}
             </a-col>
           </a-row>
         </transition>

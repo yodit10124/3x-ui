@@ -34,6 +34,7 @@ func (a *XUIController) initRouter(g *gin.RouterGroup) {
 	g.GET("/outbounds", a.xraySection("tpl-outbound"))
 	g.GET("/balancers", a.xraySection("tpl-balancer"))
 	g.GET("/dns", a.xraySection("tpl-dns"))
+	g.GET("/advanced", a.xraySection("tpl-advanced"))
 
 	a.settingController = NewSettingController(g)
 	a.xraySettingController = NewXraySettingController(g)
