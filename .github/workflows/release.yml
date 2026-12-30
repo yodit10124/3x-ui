@@ -5,6 +5,7 @@ on:
   push:
     tags:
       - "v*.*.*"
+      - "beta.v*.*.*"
   pull_request:
 
 # Actions are pinned to commit SHAs (2026-12-15 audit L-23);
@@ -380,8 +381,11 @@ jobs:
             [ -f "$f.sha256" ] || { echo "Missing checksum sidecar: $f.sha256" >&2; exit 1; }
             sha256sum -c "$f.sha256"
           done
+          PRERELEASE=""
+          case "$TAG" in beta.*) PRERELEASE="--prerelease" ;; esac
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" x-ui-* --clobber
+            if [ -n "$PRERELEASE" ]; then gh release edit "$TAG" --prerelease; fi
           else
-            gh release create "$TAG" x-ui-* --title "$TAG" --notes ""
+            gh release create "$TAG" x-ui-* --title "$TAG" --notes "" $PRERELEASE
           fi
