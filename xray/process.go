@@ -245,25 +245,71 @@ func (p *Process) GetUptime() uint64 {
 	return uint64(time.Since(p.startTime).Seconds())
 }
 
-// allocateAPIPort reserves a fresh loopback port for this Xray
-// instance's management API. The port is taken by binding :0 and
-// closing it again, so nothing else can be listening on it yet.
-// The small window between the close and Xray's own bind is safe
-// in the failing direction: if another process grabs the port
+// defaultTemplateAPIPort is the historical fixed api port shipped
+// in the default template (127.0.0.1:62789). The per-start
+// ephemeral port must never coincide with it — or with whatever
+// port a customised template configures — or anything already
+// pointing at the well-known address (a stale outbound, another
+// tool, a local process that knows the old default) would reach
+// this instance's unauthenticated gRPC API.
+const defaultTemplateAPIPort = 62789
+
+// maxAPIPortAllocationAttempts bounds the retry when the OS keeps
+// handing back an excluded port.
+const maxAPIPortAllocationAttempts = 16
+
+// ephemeralLoopbackPort asks the OS for a free loopback TCP port by
+// binding :0 and closing again. The returned port is a candidate,
+// not a reservation: the small window before Xray binds it is safe
+// in the failing direction — if another process grabs the port
 // first, Xray fails to bind its api inbound and exits, and the
-// readiness check sees a dead process instead of a foreign
-// answer.
-func allocateAPIPort() (int, error) {
+// readiness check sees a dead process instead of a foreign answer.
+func ephemeralLoopbackPort() (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, err
 	}
-	defer ln.Close()
 	addr, ok := ln.Addr().(*net.TCPAddr)
 	if !ok {
+		_ = ln.Close()
 		return 0, errors.New("unexpected listener address type")
 	}
-	return addr.Port, nil
+	port := addr.Port
+	if err := ln.Close(); err != nil {
+		return 0, err
+	}
+	return port, nil
+}
+
+// selectAPIPort picks an ephemeral port excluding the historical
+// default and the template-configured api port. The candidate
+// function is injected so the policy is testable without depending
+// on OS port allocation. Only excluded candidates are retried;
+// operational failures return immediately. Note the ephemeral port
+// is obscurity, not authentication: Commander has no credential
+// option, so any local process that finds the port can call it
+// (see the audit report's residual-risk note).
+func selectAPIPort(configuredPort int, candidate func() (int, error)) (int, error) {
+	for attempt := 0; attempt < maxAPIPortAllocationAttempts; attempt++ {
+		port, err := candidate()
+		if err != nil {
+			return 0, err
+		}
+		if port <= 0 || port > 65535 {
+			return 0, errors.New("invalid API port candidate")
+		}
+		if port == defaultTemplateAPIPort || port == configuredPort {
+			continue
+		}
+		return port, nil
+	}
+	return 0, errors.New("failed to select a non-excluded Xray API port")
+}
+
+// allocateAPIPort selects this start's api port, excluding the
+// template's configured port as well as the historical default.
+func allocateAPIPort(configuredPort int) (int, error) {
+	return selectAPIPort(configuredPort, ephemeralLoopbackPort)
 }
 
 // effectiveConfig returns the configuration bytes Xray will
@@ -277,7 +323,8 @@ func allocateAPIPort() (int, error) {
 // the restart-skipping comparison in RestartXray still sees the
 // template port, and the on-disk config.json carries the port the
 // running process really uses (the IP-limit job reads it from
-// there).
+// there). Allocation failure fails the start closed rather than
+// falling back to the known template port.
 func (p *process) effectiveConfig() ([]byte, int, error) {
 	cfg := *p.config
 	apiPort := 0
@@ -285,14 +332,9 @@ func (p *process) effectiveConfig() ([]byte, int, error) {
 		if inbound.Tag != "api" {
 			continue
 		}
-		port, err := allocateAPIPort()
+		port, err := allocateAPIPort(inbound.Port)
 		if err != nil {
-			// Allocation failure is not a reason to refuse a
-			// start: keep the configured port (the old
-			// behaviour) and let the probe do its best.
-			logger.Warningf("Failed to allocate a private API port, keeping %d: %s", inbound.Port, err)
-			apiPort = inbound.Port
-			break
+			return nil, 0, common.NewErrorf("Failed to allocate a private API port: %v", err)
 		}
 		// Copy the slice before rewriting: the caller's config
 		// must keep the template port.
