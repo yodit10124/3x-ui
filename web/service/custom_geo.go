@@ -701,6 +701,9 @@ func (s *CustomGeoService) downloadToTempOnce(resourceURL, destPath string, last
 		if forceFull {
 			return false, "", "", fmt.Errorf("%w: unexpected 304 on unconditional get", ErrCustomGeoDownload)
 		}
+		if newLastModified == "" {
+			newLastModified = lastModifiedHeader
+		}
 		updateModTime(safeDestPath)
 		return true, newLastModified, "", nil
 	}
@@ -784,10 +787,8 @@ func removeSafePathIfExists(path string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(safePath); err == nil {
-		if err := os.Remove(safePath); err != nil {
-			return err
-		}
+	if err := os.Remove(safePath); err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	return nil
 }
@@ -807,14 +808,19 @@ func backupGeoFile(destPath string) (string, error) {
 		}
 		return "", err
 	}
+	fi, err := os.Stat(destPath)
+	if err != nil {
+		return "", err
+	}
 	backupPath := destPath + ".bak-" + random.Seq(8)
 	data, err := os.ReadFile(destPath)
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(backupPath, data, 0644); err != nil {
+	if err := os.WriteFile(backupPath, data, 0600); err != nil {
 		return "", err
 	}
+	_ = os.Chtimes(backupPath, fi.ModTime(), fi.ModTime())
 	return backupPath, nil
 }
 
@@ -933,15 +939,17 @@ func (s *CustomGeoService) Create(r *model.CustomGeoResource) error {
 	}
 	r.Url = sanitizedURL
 	var existing int64
-	database.GetDB().Model(&model.CustomGeoResource{}).
-		Where("geo_type = ? AND alias = ?", r.Type, r.Alias).Count(&existing)
+	if err := database.GetDB().Model(&model.CustomGeoResource{}).
+		Where("geo_type = ? AND alias = ?", r.Type, r.Alias).Count(&existing).Error; err != nil {
+		return err
+	}
 	if existing > 0 {
 		return ErrCustomGeoDuplicateAlias
 	}
 	if err := s.syncAndSanitizeLocalPath(r); err != nil {
 		return err
 	}
-	skipped, lm, tmpPath, err := s.downloadToTemp(r.Url, r.LocalPath, r.LastModified)
+	skipped, lm, tmpPath, err := s.downloadToTempFull(r.Url, r.LocalPath)
 	if err != nil {
 		return err
 	}
@@ -950,8 +958,11 @@ func (s *CustomGeoService) Create(r *model.CustomGeoResource) error {
 	defer updateMu.Unlock()
 	// Re-check the duplicate under the lock: two concurrent creates
 	// of the same alias both pass the check above.
-	database.GetDB().Model(&model.CustomGeoResource{}).
-		Where("geo_type = ? AND alias = ?", r.Type, r.Alias).Count(&existing)
+	if err := database.GetDB().Model(&model.CustomGeoResource{}).
+		Where("geo_type = ? AND alias = ?", r.Type, r.Alias).Count(&existing).Error; err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
 	if existing > 0 {
 		_ = os.Remove(tmpPath)
 		return ErrCustomGeoDuplicateAlias
@@ -1010,9 +1021,11 @@ func (s *CustomGeoService) Update(id int, r *model.CustomGeoResource) error {
 	r.Url = sanitizedURL
 	if cur.Type != r.Type || cur.Alias != r.Alias {
 		var cnt int64
-		database.GetDB().Model(&model.CustomGeoResource{}).
+		if err := database.GetDB().Model(&model.CustomGeoResource{}).
 			Where("geo_type = ? AND alias = ? AND id <> ?", r.Type, r.Alias, id).
-			Count(&cnt)
+			Count(&cnt).Error; err != nil {
+			return err
+		}
 		if cnt > 0 {
 			return ErrCustomGeoDuplicateAlias
 		}
@@ -1032,7 +1045,7 @@ func (s *CustomGeoService) Update(id int, r *model.CustomGeoResource) error {
 	// to the new URL. Force a full download in that case.
 	var lm string
 	var tmpPath string
-	if r.Url != cur.Url {
+	if r.Url != cur.Url || r.Type != cur.Type || r.Alias != cur.Alias {
 		_, lm, tmpPath, err = s.downloadToTempFull(r.Url, r.LocalPath)
 	} else {
 		_, lm, tmpPath, err = s.downloadToTemp(r.Url, r.LocalPath, cur.LastModified)
