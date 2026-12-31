@@ -100,7 +100,7 @@ func TestFetchLatestPanelVersionLimits(t *testing.T) {
 	t.Cleanup(func() { panelReleasesURL = oldURL })
 
 	valid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`[{"tag_name":"v2.9.4-c6"}]`))
+		_, _ = w.Write([]byte(`{"tag_name":"v2.9.4-c6"}`))
 	}))
 	defer valid.Close()
 	panelReleasesURL = valid.URL
