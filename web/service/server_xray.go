@@ -233,7 +233,7 @@ func xrayDownloadClient() *http.Client {
 				return errors.New("too many redirects downloading xray")
 			}
 			switch req.URL.Hostname() {
-			case "github.com", "objects.githubusercontent.com":
+			case "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com":
 				return nil
 			default:
 				return fmt.Errorf("xray download redirected to disallowed host %q", req.URL.Hostname())
