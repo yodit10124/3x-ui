@@ -52,6 +52,9 @@ func doWarpRequest(req *http.Request) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("WARP API returned HTTP %d (%s)", resp.StatusCode, http.StatusText(resp.StatusCode))
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, warpMaxBodyBytes+1))
 	if err != nil {
 		return nil, err
@@ -80,6 +83,7 @@ func (s *WarpService) GetWarpConfig() (string, error) {
 		return "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+warpData["access_token"])
+	req.Header.Set("Content-Type", "application/json")
 
 	body, err := doWarpRequest(req)
 	if err != nil {
@@ -183,7 +187,9 @@ func (s *WarpService) RegWarp(secretKey string, publicKey string) (string, error
 	if err != nil {
 		return "", err
 	}
-	s.SettingService.SetWarp(string(warpJSON))
+	if err := s.SettingService.SetWarp(string(warpJSON)); err != nil {
+		return "", fmt.Errorf("WARP registration succeeded but saving registration data failed: %w", err)
+	}
 
 	var rspData map[string]any
 	_ = json.Unmarshal(body, &rspData)
@@ -266,7 +272,9 @@ func (s *WarpService) SetWarpLicense(license string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	s.SettingService.SetWarp(string(newWarpData))
+	if err := s.SettingService.SetWarp(string(newWarpData)); err != nil {
+		return "", fmt.Errorf("WARP license updated remotely but saving local data failed: %w", err)
+	}
 
 	return string(newWarpData), nil
 }
