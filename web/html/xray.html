@@ -580,7 +580,7 @@
         const haveRules = newTemplateSettings.routing.rules.some((r) => r?.outboundTag === tag);
         const outboundIndex = newTemplateSettings.outbounds.findIndex((o) => o.tag === tag);
         if (!haveRules && outboundIndex > 0) {
-          newTemplateSettings.outbounds.splice(outboundIndex);
+          newTemplateSettings.outbounds.splice(outboundIndex, 1);
         }
         if (haveRules && outboundIndex < 0) {
           newTemplateSettings.outbounds.push(setting);
@@ -927,15 +927,23 @@
             if (newTemplateSettings.routing.balancers == undefined) {
               newTemplateSettings.routing.balancers = [];
             }
+            const originalBalancer = newTemplateSettings.routing.balancers[index] || {};
             let tmpBalancer = {
+              ...originalBalancer,
               'tag': balancer.tag,
               'selector': balancer.selector,
               'fallbackTag': balancer.fallbackTag
             };
-            if (balancer.strategy && balancer.strategy != 'random') {
-              tmpBalancer.strategy = {
-                'type': balancer.strategy
-              };
+            const oldStrategy = originalBalancer.strategy?.type ?? 'random';
+            const newStrategy = balancer.strategy || 'random';
+            if (newStrategy !== oldStrategy) {
+              if (newStrategy === 'random') {
+                delete tmpBalancer.strategy;
+              } else {
+                tmpBalancer.strategy = {
+                  'type': newStrategy
+                };
+              }
             }
             newTemplateSettings.routing.balancers.push(tmpBalancer);
             this.templateSettings = newTemplateSettings;
@@ -1041,6 +1049,7 @@
 
         // Remove from settings
         let realIndex = newTemplateSettings.routing.balancers.findIndex((b) => b.tag === removedBalancer.tag);
+        if (realIndex < 0) return;
         newTemplateSettings.routing.balancers.splice(realIndex, 1);
 
         // Update balancers property to an empty array if there are no more balancers
@@ -1048,13 +1057,12 @@
           delete newTemplateSettings.routing.balancers;
         }
 
-        // Remove orphaned balancer references from routing rules
+        // Drop routing rules that pointed at the removed balancer;
+        // leaving them without outboundTag/balancerTag creates a
+        // targetless rule Xray rejects.
         if (newTemplateSettings.routing.rules) {
-          newTemplateSettings.routing.rules.forEach((rule) => {
-            if (rule.balancerTag && rule.balancerTag === removedBalancer.tag) {
-              delete rule.balancerTag;
-            }
-          });
+          newTemplateSettings.routing.rules = newTemplateSettings.routing.rules.filter(
+            (rule) => !(rule.balancerTag && rule.balancerTag === removedBalancer.tag));
         }
         this.templateSettings = newTemplateSettings;
         this.updateObservatorySelectors();
@@ -1162,9 +1170,13 @@
         });
       },
       replaceRule(old_index, new_index) {
-        rules = this.templateSettings.routing.rules;
-        if (new_index >= rules.length) rules.push(undefined);
-        rules.splice(new_index, 0, rules.splice(old_index, 1)[0]);
+        const rules = this.templateSettings.routing.rules;
+        if (!Array.isArray(rules)) return;
+        if (old_index < 0 || old_index >= rules.length) return;
+        const target = Math.max(0, Math.min(new_index, rules.length - 1));
+        if (old_index === target) return;
+        const [rule] = rules.splice(old_index, 1);
+        rules.splice(target, 0, rule);
         this.routingRuleSettings = JSON.stringify(rules);
       },
       deleteRule(index) {
@@ -1312,12 +1324,9 @@
             });
             // Make rules readable
             data.forEach(r => {
-              if (r.domain) r.domain = r.domain.join(',')
-              if (r.ip) r.ip = r.ip.join(',')
-              if (r.source) r.source = r.source.join(',');
-              if (r.user) r.user = r.user.join(',')
-              if (r.inboundTag) r.inboundTag = r.inboundTag.join(',')
-              if (r.protocol) r.protocol = r.protocol.join(',')
+              for (const key of ['domain', 'ip', 'source', 'user', 'inboundTag', 'protocol']) {
+                if (Array.isArray(r[key])) r[key] = r[key].join(',');
+              }
               if (r.attrs) r.attrs = JSON.stringify(r.attrs, null, 2)
             });
           }

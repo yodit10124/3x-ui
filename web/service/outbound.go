@@ -46,6 +46,9 @@ func (s *OutboundService) AddTraffic(traffics []*xray.Traffic, clientTraffics []
 	if err != nil {
 		return err, false
 	}
+	if err = tx.Commit().Error; err != nil {
+		return err, false
+	}
 
 	return nil, false
 }
