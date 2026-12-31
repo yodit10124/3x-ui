@@ -132,6 +132,10 @@
     okText: '{{ i18n "sure" }}',
     isEdit: false,
     confirm: null,
+
+    // Snapshot of the original rule, including fields not exposed by the form.
+    originalRule: null,
+
     rule: {
       type: "field",
       domain: "",
@@ -148,14 +152,138 @@
       outboundTag: "",
       balancerTag: "",
     },
+
     inboundTags: [],
     outboundTags: [],
     users: [],
     balancerTags: [],
+
+    // Routing rules are JSON-compatible configuration objects.
+    cloneRule(rule) {
+      return JSON.parse(JSON.stringify(rule));
+    },
+
+    // Convert arrays or scalar values into text for comma-separated inputs.
+    toText(value) {
+      if (value === null || value === undefined) {
+        return "";
+      }
+
+      return Array.isArray(value) ? value.join(",") : String(value);
+    },
+
+    // Normalize values for multiple-select components.
+    toArray(value) {
+      if (value === null || value === undefined || value === "") {
+        return [];
+      }
+
+      return Array.isArray(value) ? value.slice() : [value];
+    },
+
+    // Convert comma-separated text back into an array.
+    splitList(value) {
+      return this.toText(value)
+        .split(",")
+        .map(item => item.trim())
+        .filter(item => item !== "");
+    },
+
+    // Convert attribute values into text suitable for a-input.
+    attrToText(value) {
+      if (value === null || value === undefined) {
+        return "";
+      }
+
+      return typeof value === "object"
+        ? JSON.stringify(value)
+        : String(value);
+    },
+
+    // Only used for fields exposed by the form.
+    isEmptyField(value) {
+      if (value === null || value === undefined) {
+        return true;
+      }
+
+      if (typeof value === "string") {
+        return value.trim() === "";
+      }
+
+      if (Array.isArray(value)) {
+        return value.length === 0;
+      }
+
+      if (typeof value === "object") {
+        return Object.keys(value).length === 0;
+      }
+
+      return false;
+    },
+
+    // Build form data without modifying the original rule.
+    createFormRule(rule = {}) {
+      return {
+        type: Object.prototype.hasOwnProperty.call(rule, "type")
+          ? rule.type
+          : "field",
+
+        domain: this.toText(rule.domain),
+        ip: this.toText(rule.ip),
+        port: rule.port == null ? "" : rule.port,
+        sourcePort: rule.sourcePort == null ? "" : rule.sourcePort,
+        vlessRoute: rule.vlessRoute == null ? "" : rule.vlessRoute,
+        network: rule.network == null ? "" : rule.network,
+        sourceIP: this.toText(rule.sourceIP),
+        user: this.toText(rule.user),
+
+        inboundTag: this.toArray(rule.inboundTag),
+        protocol: this.toArray(rule.protocol),
+
+        attrs: rule.attrs &&
+          typeof rule.attrs === "object" &&
+          !Array.isArray(rule.attrs)
+          ? Object.entries(rule.attrs).map(([key, value]) => [
+              key,
+              this.attrToText(value)
+            ])
+          : [],
+
+        outboundTag: rule.outboundTag == null ? "" : rule.outboundTag,
+        balancerTag: rule.balancerTag == null ? "" : rule.balancerTag,
+      };
+    },
+
+    // Preserve the original type of unchanged attribute values.
+    getAttrsResult(attrs, originalAttrs) {
+      const entries = [];
+
+      for (const [key, value] of attrs) {
+        if (key === null || key === undefined || String(key).trim() === "") {
+          continue;
+        }
+
+        const name = String(key);
+
+        if (
+          originalAttrs &&
+          Object.prototype.hasOwnProperty.call(originalAttrs, name) &&
+          this.attrToText(originalAttrs[name]) === value
+        ) {
+          entries.push([name, originalAttrs[name]]);
+        } else if (!this.isEmptyField(value)) {
+          entries.push([name, value]);
+        }
+      }
+
+      return Object.fromEntries(entries);
+    },
+
     ok() {
-      newRule = ruleModal.getResult();
+      const newRule = ruleModal.getResult();
       ObjectUtil.execute(ruleModal.confirm, newRule);
     },
+
     show({
       title = '',
       okText = '{{ i18n "sure" }}',
@@ -166,44 +294,33 @@
       this.title = title;
       this.okText = okText;
       this.confirm = confirm;
-      this.visible = true;
-      if (isEdit) {
-        this.rule.domain = rule.domain ? rule.domain.join(',') : [];
-        this.rule.ip = rule.ip ? rule.ip.join(',') : [];
-        this.rule.port = rule.port;
-        this.rule.sourcePort = rule.sourcePort;
-        this.rule.vlessRoute = rule.vlessRoute;
-        this.rule.network = rule.network;
-        this.rule.sourceIP = rule.sourceIP ? rule.sourceIP.join(',') : [];
-        this.rule.user = rule.user ? rule.user.join(',') : [];
-        this.rule.inboundTag = rule.inboundTag;
-        this.rule.protocol = rule.protocol;
-        this.rule.attrs = rule.attrs ? Object.entries(rule.attrs) : [];
-        this.rule.outboundTag = rule.outboundTag;
-        this.rule.balancerTag = rule.balancerTag ? rule.balancerTag : "";
-      } else {
-        this.rule = {
-          domain: "",
-          ip: "",
-          port: "",
-          sourcePort: "",
-          vlessRoute: "",
-          network: "",
-          sourceIP: "",
-          user: "",
-          inboundTag: [],
-          protocol: [],
-          attrs: [],
-          outboundTag: "",
-          balancerTag: "",
-        }
-      }
       this.isEdit = isEdit;
-      this.inboundTags = app.templateSettings.inbounds.filter((i) => !ObjectUtil.isEmpty(i.tag)).map(obj => obj.tag);
+
+      // Always reset the snapshot when creating a new rule.
+      this.originalRule = isEdit
+        ? this.cloneRule(rule || {})
+        : null;
+
+      // Replace the complete form object to avoid stale form state.
+      this.rule = this.createFormRule(this.originalRule || {});
+
+      this.inboundTags = app.templateSettings.inbounds
+        .filter((i) => !ObjectUtil.isEmpty(i.tag))
+        .map(obj => obj.tag);
+
       this.inboundTags.push(...app.inboundTags);
-      if (app.enableDNS && !ObjectUtil.isEmpty(app.dnsTag)) this.inboundTags.push(app.dnsTag)
-      this.outboundTags = ["", ...app.templateSettings.outbounds.filter((o) => !ObjectUtil.isEmpty(o.tag)).map(obj =>
-        obj.tag)];
+
+      if (app.enableDNS && !ObjectUtil.isEmpty(app.dnsTag)) {
+        this.inboundTags.push(app.dnsTag);
+      }
+
+      this.outboundTags = [
+        "",
+        ...app.templateSettings.outbounds
+          .filter((o) => !ObjectUtil.isEmpty(o.tag))
+          .map(obj => obj.tag)
+      ];
+
       if (app.clientReverseTags) {
         app.clientReverseTags.forEach(tag => {
           if (tag && !this.outboundTags.includes(tag)) {
@@ -211,47 +328,78 @@
           }
         });
       }
+
       this.balancerTags = [""];
-      if (app.templateSettings.routing && app.templateSettings.routing.balancers) {
-        this.balancerTags = ["", ...app.templateSettings.routing.balancers.filter((o) => !ObjectUtil.isEmpty(o.tag))
-          .map(obj => obj.tag)
+
+      if (
+        app.templateSettings.routing &&
+        app.templateSettings.routing.balancers
+      ) {
+        this.balancerTags = [
+          "",
+          ...app.templateSettings.routing.balancers
+            .filter((o) => !ObjectUtil.isEmpty(o.tag))
+            .map(obj => obj.tag)
         ];
       }
+
+      this.visible = true;
     },
+
     close() {
       ruleModal.visible = false;
       ruleModal.loading(false);
     },
+
     loading(loading = true) {
       ruleModal.confirmLoading = loading;
     },
+
     getResult() {
-      value = ruleModal.rule;
-      rule = {};
-      newRule = {};
-      rule.type = "field";
-      rule.domain = value.domain.length > 0 ? value.domain.split(',').map(s => s.trim()) : [];
-      rule.ip = value.ip.length > 0 ? value.ip.split(',').map(s => s.trim()) : [];
-      rule.port = value.port;
-      rule.sourcePort = value.sourcePort;
-      rule.vlessRoute = value.vlessRoute;
-      rule.network = value.network;
-      rule.sourceIP = value.sourceIP.length > 0 ? value.sourceIP.split(',').map(s => s.trim()) : [];
-      rule.user = value.user.length > 0 ? value.user.split(',').map(s => s.trim()) : [];
-      rule.inboundTag = value.inboundTag;
-      rule.protocol = value.protocol;
-      rule.attrs = Object.fromEntries(value.attrs);
-      rule.outboundTag = value.outboundTag == "" ? undefined : value.outboundTag;
-      rule.balancerTag = value.balancerTag == "" ? undefined : value.balancerTag;
-      for (const [key, value] of Object.entries(rule)) {
-        if (value !== null && value !== undefined && !(Array.isArray(value) && value.length === 0) && !(
-            typeof value === 'object' && Object.keys(value).length === 0) && value !== '') {
-          newRule[key] = value;
+      const value = ruleModal.rule;
+
+      // Start with the complete original rule, not an empty whitelist.
+      const newRule = ruleModal.isEdit && ruleModal.originalRule
+        ? ruleModal.cloneRule(ruleModal.originalRule)
+        : { type: "field" };
+
+      // Only fields actually exposed by the form may be overwritten/deleted.
+      // "type" is intentionally excluded because it is not editable.
+      const formFields = {
+        domain: ruleModal.splitList(value.domain),
+        ip: ruleModal.splitList(value.ip),
+        port: value.port,
+        sourcePort: value.sourcePort,
+        vlessRoute: value.vlessRoute,
+        network: value.network,
+        sourceIP: ruleModal.splitList(value.sourceIP),
+        user: ruleModal.splitList(value.user),
+
+        inboundTag: ruleModal.toArray(value.inboundTag),
+        protocol: ruleModal.toArray(value.protocol),
+
+        attrs: ruleModal.getAttrsResult(
+          value.attrs,
+          newRule.attrs
+        ),
+
+        outboundTag: value.outboundTag,
+        balancerTag: value.balancerTag,
+      };
+
+      // Remove cleared form fields, but never filter unknown fields.
+      for (const [key, fieldValue] of Object.entries(formFields)) {
+        if (ruleModal.isEmptyField(fieldValue)) {
+          delete newRule[key];
+        } else {
+          newRule[key] = fieldValue;
         }
       }
+
       return newRule;
     }
   };
+
   new Vue({
     delimiters: ['[[', ']]'],
     el: '#rule-modal',
