@@ -291,8 +291,8 @@ var panelVersionMaxBodyBytes int64 = 1 << 20
 
 func fetchLatestPanelVersion() (string, error) {
 	client := &http.Client{Timeout: panelVersionTimeout}
-	// Main line: /releases/latest only returns full releases, so beta
-	// prereleases never surface as panel updates here.
+	// /releases/latest only returns full releases, so prereleases
+	// never surface as panel updates.
 	resp, err := client.Get(panelReleasesURL)
 	if err != nil {
 		return "", err
