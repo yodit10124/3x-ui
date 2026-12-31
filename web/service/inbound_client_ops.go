@@ -8,7 +8,6 @@ import (
 	"github.com/mhsanaei/3x-ui/v2/util/common"
 	"github.com/mhsanaei/3x-ui/v2/xray"
 	"gorm.io/gorm"
-	"strings"
 	"time"
 )
 
@@ -608,94 +607,180 @@ func (s *InboundService) ResetInboundTraffic(id int) error {
 	return result.Error
 }
 
-func (s *InboundService) DelDepletedClients(id int) (err error) {
+// DelDepletedClients deletes clients that exhausted their traffic
+// or expired (reset = 0 only), for one inbound (id >= 0) or all
+// (id < 0). Every database operation — the depleted-row query,
+// inbound reads, settings saves, empty-inbound deletion (inbound
+// row, its traffic rows and client IPs) and the final traffic-row
+// delete — runs in ONE transaction, so a failure anywhere rolls
+// back cleanly instead of leaving half-deleted state (the old code
+// mixed db and tx, deleted empty inbounds through DelInbound
+// outside the transaction ignoring its error, and never checked
+// the commit error). The Xray API removal of emptied inbounds
+// cannot join a DB transaction, so it runs after commit; an API
+// failure reports needRestart instead of pretending the committed
+// deletion failed.
+func (s *InboundService) DelDepletedClients(id int) (needRestart bool, err error) {
 	db := database.GetDB()
-	tx := db.Begin()
-	defer func() {
-		if err == nil {
-			tx.Commit()
-		} else {
-			tx.Rollback()
-		}
-	}()
-
-	whereText := "reset = 0 and inbound_id "
-	if id < 0 {
-		whereText += "> ?"
-	} else {
-		whereText += "= ?"
-	}
-
-	// Only consider truly depleted clients: expired OR traffic exhausted
 	now := time.Now().Unix() * 1000
-	depletedClients := []xray.ClientTraffic{}
-	err = db.Model(xray.ClientTraffic{}).
-		Where(whereText+" and ((total > 0 and up + down >= total) or (expiry_time > 0 and expiry_time <= ?))", id, now).
-		Select("inbound_id, GROUP_CONCAT(email) as email").
-		Group("inbound_id").
-		Find(&depletedClients).Error
-	if err != nil {
-		return err
+
+	type depletedRow struct {
+		InboundId int    `gorm:"column:inbound_id"`
+		Email     string `gorm:"column:email"`
 	}
 
-	for _, depletedClient := range depletedClients {
-		emails := strings.Split(depletedClient.Email, ",")
-		oldInbound, err := s.GetInbound(depletedClient.InboundId)
-		if err != nil {
-			return err
+	var deletedInboundTags []string
+
+	err = db.Transaction(func(tx *gorm.DB) error {
+		query := tx.Model(&xray.ClientTraffic{}).
+			Where(
+				"reset = 0 AND ((total > 0 AND up + down >= total) OR (expiry_time > 0 AND expiry_time <= ?))",
+				now,
+			)
+		if id < 0 {
+			query = query.Where("inbound_id > ?", id)
+		} else {
+			query = query.Where("inbound_id = ?", id)
 		}
-		var oldSettings map[string]any
-		err = json.Unmarshal([]byte(oldInbound.Settings), &oldSettings)
-		if err != nil {
+
+		// Exact rows, grouped in Go: the old GROUP_CONCAT(email)
+		// plus Split(",") would mangle any email containing a
+		// comma.
+		var rows []depletedRow
+		if err := query.
+			Select("inbound_id, email").
+			Find(&rows).Error; err != nil {
 			return err
 		}
 
-		// L-10: malformed stored settings must error, not panic.
-		oldClients, ok := settingsClients(oldSettings)
-		if !ok {
-			return common.NewError("invalid stored inbound settings: clients is not an array")
+		emailsByInbound := make(map[int]map[string]struct{})
+		for _, row := range rows {
+			if emailsByInbound[row.InboundId] == nil {
+				emailsByInbound[row.InboundId] = make(map[string]struct{})
+			}
+			emailsByInbound[row.InboundId][row.Email] = struct{}{}
 		}
-		var newClients []any
-		for _, client := range oldClients {
-			deplete := false
-			c, ok := client.(map[string]any)
-			if ok {
-				clientEmail, _ := c["email"].(string)
-				for _, email := range emails {
-					if email == clientEmail {
-						deplete = true
-						break
-					}
+
+		for inboundID, depletedEmails := range emailsByInbound {
+			var inbound model.Inbound
+			if err := tx.First(&inbound, inboundID).Error; err != nil {
+				return err
+			}
+
+			var settings map[string]any
+			if err := json.Unmarshal([]byte(inbound.Settings), &settings); err != nil {
+				return err
+			}
+
+			oldClients, ok := settingsClients(settings)
+			if !ok {
+				return common.NewError("invalid stored inbound settings: clients is not an array")
+			}
+
+			newClients := make([]any, 0, len(oldClients))
+			for _, client := range oldClients {
+				clientMap, ok := client.(map[string]any)
+				if !ok {
+					newClients = append(newClients, client)
+					continue
+				}
+
+				email, _ := clientMap["email"].(string)
+				if _, depleted := depletedEmails[email]; !depleted {
+					newClients = append(newClients, client)
 				}
 			}
-			if !deplete {
-				newClients = append(newClients, client)
+
+			if len(newClients) > 0 {
+				settings["clients"] = newClients
+				encoded, err := json.MarshalIndent(settings, "", "  ")
+				if err != nil {
+					return err
+				}
+
+				inbound.Settings = string(encoded)
+				if err := tx.Save(&inbound).Error; err != nil {
+					return err
+				}
+				continue
+			}
+
+			// Empty inbound: delete its DB data inside the
+			// transaction; the Xray API removal waits until
+			// after commit.
+			if inbound.Enable {
+				deletedInboundTags = append(deletedInboundTags, inbound.Tag)
+			}
+
+			if err := tx.Where("inbound_id = ?", inboundID).
+				Delete(&xray.ClientTraffic{}).Error; err != nil {
+				return err
+			}
+
+			// Client IP records for every client of this inbound.
+			var allEmails []string
+			for _, client := range oldClients {
+				clientMap, ok := client.(map[string]any)
+				if !ok {
+					continue
+				}
+				email, _ := clientMap["email"].(string)
+				if email != "" {
+					allEmails = append(allEmails, email)
+				}
+			}
+			for _, batch := range chunkStrings(uniqueNonEmptyStrings(allEmails), sqliteMaxVars) {
+				if err := tx.Where("client_email IN ?", batch).
+					Delete(&model.InboundClientIps{}).Error; err != nil {
+					return err
+				}
+			}
+
+			if err := tx.Delete(&model.Inbound{}, inboundID).Error; err != nil {
+				return err
 			}
 		}
-		if len(newClients) > 0 {
-			oldSettings["clients"] = newClients
 
-			newSettings, err := json.MarshalIndent(oldSettings, "", "  ")
-			if err != nil {
-				return err
-			}
-
-			oldInbound.Settings = string(newSettings)
-			err = tx.Save(oldInbound).Error
-			if err != nil {
-				return err
-			}
+		// Finally delete the depleted traffic rows with the same
+		// condition used to select them, inside the same
+		// transaction.
+		deleteQuery := tx.Where(
+			"reset = 0 AND ((total > 0 AND up + down >= total) OR (expiry_time > 0 AND expiry_time <= ?))",
+			now,
+		)
+		if id < 0 {
+			deleteQuery = deleteQuery.Where("inbound_id > ?", id)
 		} else {
-			// Delete inbound if no client remains
-			s.DelInbound(depletedClient.InboundId)
+			deleteQuery = deleteQuery.Where("inbound_id = ?", id)
+		}
+		if err := deleteQuery.Delete(&xray.ClientTraffic{}).Error; err != nil {
+			return err
+		}
+
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+
+	// DB is committed; API failures only flag a restart so the
+	// running config realigns with the database.
+	for _, tag := range deletedInboundTags {
+		if tag == "" {
+			continue
+		}
+
+		s.xrayApi.Init(p.GetAPIPort())
+		apiErr := s.xrayApi.DelInbound(tag)
+		s.xrayApi.Close()
+
+		if apiErr != nil {
+			logger.Debug("Unable to delete inbound by api:", apiErr)
+			needRestart = true
+		} else {
+			logger.Debug("Inbound deleted by api:", tag)
 		}
 	}
 
-	// Delete stats only for truly depleted clients
-	err = tx.Where(whereText+" and ((total > 0 and up + down >= total) or (expiry_time > 0 and expiry_time <= ?))", id, now).Delete(xray.ClientTraffic{}).Error
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return needRestart, nil
 }

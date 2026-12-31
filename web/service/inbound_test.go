@@ -461,3 +461,126 @@ func TestUpdateClientTrafficByEmailRejectsNegative(t *testing.T) {
 		t.Fatalf("valid update not applied: up %d down %d allTime %d", stored.Up, stored.Down, stored.AllTime)
 	}
 }
+
+// DelDepletedClients runs in one transaction: depleted clients are
+// removed from settings and traffic, active clients stay, an
+// inbound left empty is deleted with its traffic and IP rows.
+func TestDelDepletedClients(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	if err := database.InitDB(dbPath); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	t.Cleanup(func() { database.CloseDB() })
+	db := database.GetDB()
+	svc := &InboundService{}
+
+	inbound1 := model.Inbound{Tag: "depleted-test-1", Enable: false, Settings: `{"clients":[{"email":"used"},{"email":"active"}]}`}
+	if err := db.Create(&inbound1).Error; err != nil {
+		t.Fatal(err)
+	}
+	inbound2 := model.Inbound{Tag: "depleted-test-2", Enable: false, Settings: `{"clients":[{"email":"only"}]}`}
+	if err := db.Create(&inbound2).Error; err != nil {
+		t.Fatal(err)
+	}
+	stats := []xray.ClientTraffic{
+		{InboundId: inbound1.Id, Email: "used", Reset: 0, Total: 100, Up: 60, Down: 40},
+		{InboundId: inbound1.Id, Email: "active", Reset: 0, Total: 100, Up: 10, Down: 10},
+		{InboundId: inbound2.Id, Email: "only", Reset: 0, Total: 100, Up: 100},
+	}
+	for i := range stats {
+		if err := db.Create(&stats[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Create(&model.InboundClientIps{ClientEmail: "only", Ips: "1.2.3.4"}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.DelDepletedClients(-1); err != nil {
+		t.Fatalf("DelDepletedClients: %v", err)
+	}
+
+	var got1 model.Inbound
+	if err := db.First(&got1, inbound1.Id).Error; err != nil {
+		t.Fatalf("inbound with active client should remain: %v", err)
+	}
+	var settings1 map[string]any
+	if err := json.Unmarshal([]byte(got1.Settings), &settings1); err != nil {
+		t.Fatal(err)
+	}
+	clients1, ok := settingsClients(settings1)
+	if !ok || len(clients1) != 1 {
+		t.Fatalf("remaining clients = %v, want one", settings1["clients"])
+	}
+	if email, _ := clients1[0].(map[string]any)["email"].(string); email != "active" {
+		t.Fatalf("remaining client = %q, want active", email)
+	}
+
+	var got2 model.Inbound
+	if err := db.First(&got2, inbound2.Id).Error; err == nil {
+		t.Fatal("inbound with no remaining clients should be deleted")
+	}
+	var ipCount int64
+	db.Model(&model.InboundClientIps{}).Where("client_email = ?", "only").Count(&ipCount)
+	if ipCount != 0 {
+		t.Fatalf("client IP rows for deleted inbound = %d, want 0", ipCount)
+	}
+
+	var traffic []xray.ClientTraffic
+	if err := db.Find(&traffic).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(traffic) != 1 || traffic[0].Email != "active" {
+		t.Fatalf("remaining traffic = %+v, want only active", traffic)
+	}
+}
+
+// A failure mid-cleanup (malformed stored settings) must roll the
+// whole transaction back: no traffic row or inbound is deleted.
+func TestDelDepletedClientsMalformedSettingsRollsBack(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	if err := database.InitDB(dbPath); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	t.Cleanup(func() { database.CloseDB() })
+	db := database.GetDB()
+	svc := &InboundService{}
+
+	good := model.Inbound{Tag: "depleted-good", Enable: false, Settings: `{"clients":[{"email":"gone"},{"email":"stay"}]}`}
+	if err := db.Create(&good).Error; err != nil {
+		t.Fatal(err)
+	}
+	bad := model.Inbound{Tag: "depleted-bad", Enable: false, Settings: `not-json`}
+	if err := db.Create(&bad).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, stat := range []xray.ClientTraffic{
+		{InboundId: good.Id, Email: "gone", Reset: 0, Total: 100, Up: 100},
+		{InboundId: bad.Id, Email: "used", Reset: 0, Total: 100, Up: 100},
+	} {
+		s := stat
+		if err := db.Create(&s).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := svc.DelDepletedClients(-1); err == nil {
+		t.Fatal("expected malformed settings error")
+	}
+
+	// Nothing may be half-deleted: both inbounds and both traffic
+	// rows survive, good inbound's settings untouched.
+	var inboundCount, trafficCount int64
+	db.Model(&model.Inbound{}).Count(&inboundCount)
+	db.Model(&xray.ClientTraffic{}).Count(&trafficCount)
+	if inboundCount != 2 || trafficCount != 2 {
+		t.Fatalf("after rollback inbounds=%d traffic=%d, want 2/2", inboundCount, trafficCount)
+	}
+	var gotGood model.Inbound
+	if err := db.First(&gotGood, good.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if gotGood.Settings != good.Settings {
+		t.Fatalf("good inbound settings changed despite rollback: %q", gotGood.Settings)
+	}
+}
