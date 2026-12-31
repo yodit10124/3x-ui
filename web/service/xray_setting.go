@@ -23,10 +23,11 @@ func (s *XraySettingService) SaveXraySetting(newXraySettings string) error {
 	if err := s.CheckXrayConfig(newXraySettings); err != nil {
 		return err
 	}
-	if hoisted, err := EnsureStatsRouting(newXraySettings); err == nil {
-		newXraySettings = hoisted
+	hoisted, err := EnsureStatsRouting(newXraySettings)
+	if err != nil {
+		return err
 	}
-	return s.SettingService.saveSetting("xrayTemplateConfig", newXraySettings)
+	return s.SettingService.saveSetting("xrayTemplateConfig", hoisted)
 }
 
 func (s *XraySettingService) CheckXrayConfig(XrayTemplateConfig string) error {
