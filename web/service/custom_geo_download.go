@@ -211,6 +211,9 @@ func (s *CustomGeoService) downloadToTempOnce(resourceURL, destPath string, last
 		if forceFull {
 			return false, "", "", fmt.Errorf("%w: unexpected 304 on unconditional get", ErrCustomGeoDownload)
 		}
+		if newLastModified == "" {
+			newLastModified = lastModifiedHeader
+		}
 		updateModTime(safeDestPath)
 		return true, newLastModified, "", nil
 	}
@@ -294,10 +297,8 @@ func removeSafePathIfExists(path string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(safePath); err == nil {
-		if err := os.Remove(safePath); err != nil {
-			return err
-		}
+	if err := os.Remove(safePath); err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	return nil
 }
@@ -317,14 +318,22 @@ func backupGeoFile(destPath string) (string, error) {
 		}
 		return "", err
 	}
+	fi, err := os.Stat(destPath)
+	if err != nil {
+		return "", err
+	}
 	backupPath := destPath + ".bak-" + random.Seq(8)
 	data, err := os.ReadFile(destPath)
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(backupPath, data, 0644); err != nil {
+	// 0600: geo backups need not be world-readable. Preserve the
+	// original mtime so a rollback does not make stale content look
+	// fresh to If-Modified-Since conditional downloads.
+	if err := os.WriteFile(backupPath, data, 0600); err != nil {
 		return "", err
 	}
+	_ = os.Chtimes(backupPath, fi.ModTime(), fi.ModTime())
 	return backupPath, nil
 }
 
