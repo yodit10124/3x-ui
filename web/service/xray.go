@@ -128,7 +128,11 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 		}
 		// get settings clients
 		settings := map[string]any{}
-		json.Unmarshal([]byte(inbound.Settings), &settings)
+		if inbound.Settings != "" {
+			if err := json.Unmarshal([]byte(inbound.Settings), &settings); err != nil {
+				return nil, fmt.Errorf("invalid settings for inbound %d: %w", inbound.Id, err)
+			}
+		}
 		clients, ok := settings["clients"].([]any)
 		if ok {
 			// Fast O(N) lookup map for client traffic enablement
@@ -183,7 +187,9 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 		if len(inbound.StreamSettings) > 0 {
 			// Unmarshal stream JSON
 			var stream map[string]any
-			json.Unmarshal([]byte(inbound.StreamSettings), &stream)
+			if err := json.Unmarshal([]byte(inbound.StreamSettings), &stream); err != nil {
+				return nil, fmt.Errorf("invalid stream settings for inbound %d: %w", inbound.Id, err)
+			}
 
 			// Remove the "settings" field under "tlsSettings" and "realitySettings"
 			tlsSettings, ok1 := stream["tlsSettings"].(map[string]any)
