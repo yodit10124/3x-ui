@@ -120,7 +120,12 @@ func (s *InboundService) AddInbound(inbound *model.Inbound) (*model.Inbound, boo
 	if err == nil {
 		if len(inbound.ClientStats) == 0 {
 			for _, client := range clients {
-				s.AddClientStat(tx, inbound.Id, &client)
+				if client.Email == "" {
+					continue
+				}
+				if err = s.AddClientStat(tx, inbound.Id, &client); err != nil {
+					return inbound, false, err
+				}
 			}
 		}
 	} else {
@@ -436,7 +441,7 @@ func (s *InboundService) UpdateInbound(inbound *model.Inbound) (*model.Inbound, 
 	// failure; returning it directly left err nil and the defer
 	// committed the partial transaction.
 	err = tx.Save(oldInbound).Error
-	return inbound, needRestart, err
+	return oldInbound, needRestart, err
 }
 
 func (s *InboundService) buildRuntimeInboundForAPI(tx *gorm.DB, inbound *model.Inbound) (*model.Inbound, error) {
@@ -517,11 +522,13 @@ func (s *InboundService) updateClientTraffics(tx *gorm.DB, oldInbound *model.Inb
 	// email have no stats row to sync — skip them on both sides instead of
 	// risking a unique-constraint hit or accidental delete of an unrelated row.
 	oldEmails := make(map[string]struct{}, len(oldClients))
+	oldByEmail := make(map[string]model.Client, len(oldClients))
 	for i := range oldClients {
 		if oldClients[i].Email == "" {
 			continue
 		}
 		oldEmails[oldClients[i].Email] = struct{}{}
+		oldByEmail[oldClients[i].Email] = oldClients[i]
 	}
 	newEmails := make(map[string]struct{}, len(newClients))
 	for i := range newClients {
@@ -551,6 +558,27 @@ func (s *InboundService) updateClientTraffics(tx *gorm.DB, oldInbound *model.Inb
 			continue
 		}
 		if _, existed := oldEmails[email]; existed {
+			// Sync quota/expiry/reset changes for kept clients; the
+			// single-client edit path already does this via
+			// UpdateClientStat, whole-inbound edit did not.
+			oldClient := oldByEmail[email]
+			changes := make(map[string]any)
+			if oldClient.TotalGB != newClients[i].TotalGB {
+				changes["total"] = newClients[i].TotalGB
+			}
+			if oldClient.ExpiryTime != newClients[i].ExpiryTime {
+				changes["expiry_time"] = newClients[i].ExpiryTime
+			}
+			if oldClient.Reset != newClients[i].Reset {
+				changes["reset"] = newClients[i].Reset
+			}
+			if len(changes) > 0 {
+				if err := tx.Model(xray.ClientTraffic{}).
+					Where("inbound_id = ? AND email = ?", oldInbound.Id, email).
+					Updates(changes).Error; err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if err := s.AddClientStat(tx, oldInbound.Id, &newClients[i]); err != nil {

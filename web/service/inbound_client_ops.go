@@ -197,6 +197,8 @@ func (s *InboundService) ToggleClientEnableByEmail(clientEmail string) (bool, bo
 				clientId = oldClient.Password
 			case "shadowsocks":
 				clientId = oldClient.Email
+			case "hysteria", "hysteria2":
+				clientId = oldClient.Auth
 			default:
 				clientId = oldClient.ID
 			}
@@ -285,6 +287,8 @@ func (s *InboundService) ResetClientIpLimitByEmail(clientEmail string, count int
 				clientId = oldClient.Password
 			case "shadowsocks":
 				clientId = oldClient.Email
+			case "hysteria", "hysteria2":
+				clientId = oldClient.Auth
 			default:
 				clientId = oldClient.ID
 			}
@@ -351,6 +355,8 @@ func (s *InboundService) ResetClientExpiryTimeByEmail(clientEmail string, expiry
 				clientId = oldClient.Password
 			case "shadowsocks":
 				clientId = oldClient.Email
+			case "hysteria", "hysteria2":
+				clientId = oldClient.Auth
 			default:
 				clientId = oldClient.ID
 			}
@@ -420,6 +426,8 @@ func (s *InboundService) ResetClientTrafficLimitByEmail(clientEmail string, tota
 				clientId = oldClient.Password
 			case "shadowsocks":
 				clientId = oldClient.Email
+			case "hysteria", "hysteria2":
+				clientId = oldClient.Auth
 			default:
 				clientId = oldClient.ID
 			}

@@ -125,7 +125,10 @@ func (s *InboundService) AddInboundClient(data *model.Inbound) (bool, error) {
 	s.xrayApi.Init(p.GetAPIPort())
 	for _, client := range clients {
 		if len(client.Email) > 0 {
-			s.AddClientStat(tx, data.Id, &client)
+			if err = s.AddClientStat(tx, data.Id, &client); err != nil {
+				s.xrayApi.Close()
+				return false, err
+			}
 			if client.Enable {
 				cipher := ""
 				if oldInbound.Protocol == "shadowsocks" {
@@ -222,6 +225,9 @@ func (s *InboundService) CopyInboundClients(targetInboundID int, sourceInboundID
 	}
 	if targetInboundID == sourceInboundID {
 		return result, false, common.NewError("source and target inbounds must be different")
+	}
+	if len(clientEmails) == 0 {
+		return result, false, common.NewError("no clients selected")
 	}
 
 	targetInbound, err := s.GetInbound(targetInboundID)
@@ -422,8 +428,8 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 	}
 	// L-10: the replacement client is clients[0] below; an empty
 	// list panicked instead of returning an error.
-	if len(clients) == 0 {
-		return false, common.NewError("no client provided")
+	if len(clients) != 1 {
+		return false, common.NewError("exactly one client must be provided")
 	}
 
 	// L-7: same email gate as the other three client write paths
@@ -441,8 +447,8 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 	}
 
 	interfaceClients, ok := settingsClients(settings)
-	if !ok || len(interfaceClients) == 0 {
-		return false, common.NewError("invalid inbound settings: clients is not a non-empty array")
+	if !ok || len(interfaceClients) != 1 {
+		return false, common.NewError("invalid inbound settings: expected exactly one client")
 	}
 
 	oldInbound, err := s.GetInbound(data.Id)
@@ -555,7 +561,9 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 				return false, err
 			}
 		} else {
-			s.AddClientStat(tx, data.Id, &clients[0])
+			if err = s.AddClientStat(tx, data.Id, &clients[0]); err != nil {
+				return false, err
+			}
 		}
 	} else {
 		err = s.DelClientStat(tx, oldEmail)
@@ -617,5 +625,6 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 		logger.Debug("Client old email not found")
 		needRestart = true
 	}
-	return needRestart, tx.Save(oldInbound).Error
+	err = tx.Save(oldInbound).Error
+	return needRestart, err
 }
