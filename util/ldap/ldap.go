@@ -3,9 +3,12 @@ package ldaputil
 import (
 	"crypto/tls"
 	"fmt"
+	"time"
 
 	"github.com/go-ldap/ldap/v3"
 )
+
+const ldapOperationTimeout = 10 * time.Second
 
 type Config struct {
 	Host       string
@@ -43,6 +46,7 @@ func FetchVlessFlags(cfg Config) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
+	conn.SetTimeout(ldapOperationTimeout)
 	defer conn.Close()
 
 	if cfg.BindDN != "" {
@@ -119,6 +123,7 @@ func AuthenticateUser(cfg Config, username, password string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	conn.SetTimeout(ldapOperationTimeout)
 	defer conn.Close()
 
 	// Optional initial bind for search

@@ -200,6 +200,12 @@ func verifyTOTP(token string, code string, now time.Time) bool {
 // hash of the same password has a different salt and would fail that
 // string comparison, logging the user out right after the change.
 func (s *UserService) UpdateUser(id int, username string, password string) (string, error) {
+	if username == "" {
+		return "", errors.New("username can not be empty")
+	}
+	if password == "" {
+		return "", errors.New("password can not be empty")
+	}
 	db := database.GetDB()
 	hashedPassword, err := crypto.HashPasswordAsBcrypt(password)
 
