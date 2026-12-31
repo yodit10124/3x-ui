@@ -1149,6 +1149,16 @@ class Outbound extends CommonClass {
     }
 
     static fromJson(json = {}) {
+        // Xray deprecated the blackhole outbound: migrate on load to
+        // freedom with an unconditional firewall block rule, so saving
+        // from the editor writes the current form.
+        if (json.protocol === Protocols.Blackhole) {
+            const rule = { action: 'block', delay: 0, logLevel: 'none' };
+            if (json.settings && json.settings.response && json.settings.response.type === 'http') {
+                rule.reply = { type: 'http' };
+            }
+            json = { ...json, protocol: Protocols.Freedom, settings: { firewall: [rule] } };
+        }
         return new Outbound(
             json.tag,
             json.protocol,
@@ -1488,8 +1498,9 @@ Outbound.FreedomSettings = class extends CommonClass {
     }
 
     static fromJson(json = {}) {
-        const finalRules = Array.isArray(json.finalRules)
-            ? json.finalRules.map(rule => Outbound.FreedomSettings.FinalRule.fromJson(rule))
+        const rawRules = Array.isArray(json.firewall) ? json.firewall : json.finalRules;
+        const finalRules = Array.isArray(rawRules)
+            ? rawRules.map(rule => Outbound.FreedomSettings.FinalRule.fromJson(rule))
             : [];
 
         // Backward compatibility: map legacy ipsBlocked entries to blocking finalRules.
@@ -1512,7 +1523,7 @@ Outbound.FreedomSettings = class extends CommonClass {
             redirect: ObjectUtil.isEmpty(this.redirect) ? undefined : this.redirect,
             fragment: Object.keys(this.fragment).length === 0 ? undefined : this.fragment,
             noises: this.noises.length === 0 ? undefined : Outbound.FreedomSettings.Noise.toJsonArray(this.noises),
-            finalRules: this.finalRules.length === 0 ? undefined : Outbound.FreedomSettings.FinalRule.toJsonArray(this.finalRules),
+            firewall: this.finalRules.length === 0 ? undefined : Outbound.FreedomSettings.FinalRule.toJsonArray(this.finalRules),
         };
     }
 };
@@ -1575,13 +1586,15 @@ Outbound.FreedomSettings.Noise = class extends CommonClass {
 };
 
 Outbound.FreedomSettings.FinalRule = class extends CommonClass {
-    constructor(action = 'block', network = '', port = '', ip = [], blockDelay = '') {
+    constructor(action = 'block', network = '', port = '', ip = [], blockDelay = '', logLevel = '', reply = undefined) {
         super();
         this.action = action;
         this.network = network;
         this.port = port;
         this.ip = Array.isArray(ip) ? ip : [];
         this.blockDelay = blockDelay;
+        this.logLevel = logLevel;
+        this.reply = reply;
     }
 
     static fromJson(json = {}) {
@@ -1590,7 +1603,9 @@ Outbound.FreedomSettings.FinalRule = class extends CommonClass {
             Array.isArray(json.network) ? json.network.join(',') : json.network,
             json.port,
             json.ip || [],
-            json.blockDelay,
+            json.delay !== undefined ? json.delay : json.blockDelay,
+            json.logLevel,
+            json.reply,
         );
     }
 
@@ -1600,7 +1615,9 @@ Outbound.FreedomSettings.FinalRule = class extends CommonClass {
             network: ObjectUtil.isEmpty(this.network) ? undefined : this.network,
             port: ObjectUtil.isEmpty(this.port) ? undefined : this.port,
             ip: this.ip.length === 0 ? undefined : this.ip,
-            blockDelay: this.action === 'block' && !ObjectUtil.isEmpty(this.blockDelay) ? this.blockDelay : undefined,
+            delay: this.action === 'block' && !ObjectUtil.isEmpty(this.blockDelay) ? this.blockDelay : undefined,
+            logLevel: ObjectUtil.isEmpty(this.logLevel) ? undefined : this.logLevel,
+            reply: this.reply,
         };
     }
 };

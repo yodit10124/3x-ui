@@ -291,6 +291,21 @@ func (s *CustomGeoService) prepareGeoDownload(id int, onStartup bool) (displayNa
 func (s *CustomGeoService) commitGeoDownload(prepared *geoDownload, onStartup bool) (displayName string, commit *geoCommit, err error) {
 	r := prepared.record
 	displayName = prepared.displayName
+	// The download ran lock-free; the record may have been updated or
+	// deleted meanwhile. Committing stale content over a newer record
+	// (or resurrecting a deleted file) is refused.
+	var current model.CustomGeoResource
+	if err := database.GetDB().First(&current, r.Id).Error; err != nil {
+		_ = os.Remove(prepared.tmpPath)
+		if database.IsNotFound(err) {
+			return displayName, nil, ErrCustomGeoNotFound
+		}
+		return displayName, nil, err
+	}
+	if current.Type != r.Type || current.Alias != r.Alias || current.Url != r.Url {
+		_ = os.Remove(prepared.tmpPath)
+		return displayName, nil, fmt.Errorf("custom geo resource %d changed during download; retry the update", r.Id)
+	}
 	// Back up the current file before the download replaces it, so
 	// a failed metadata update restores the old content instead of
 	// leaving the file and the record inconsistent.
@@ -312,7 +327,11 @@ func (s *CustomGeoService) commitGeoDownload(prepared *geoDownload, onStartup bo
 		"local_path":      prepared.destPath,
 		"last_updated_at": now,
 	}
-	if err = database.GetDB().Model(&model.CustomGeoResource{}).Where("id = ?", r.Id).Updates(updates).Error; err != nil {
+	res := database.GetDB().Model(&model.CustomGeoResource{}).Where("id = ?", r.Id).Updates(updates)
+	if res.Error == nil && res.RowsAffected == 0 {
+		res.Error = ErrCustomGeoNotFound
+	}
+	if err = res.Error; err != nil {
 		rollbackGeoFile(backupPath, prepared.destPath)
 		if onStartup {
 			logger.Warningf("custom geo startup id=%d: persist metadata: %v", r.Id, err)
