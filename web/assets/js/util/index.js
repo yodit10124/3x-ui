@@ -15,6 +15,13 @@ class HttpUtil {
         Vue.prototype.$message[messageType](msg.msg);
     }
 
+    static _errorToMsg(error) {
+        const data = error.response?.data;
+        return new Msg(false,
+            data?.msg || data?.message || error.message || 'Request failed',
+            data?.obj ?? null);
+    }
+
     static _respToMsg(resp) {
         if (!resp || !resp.data) {
             return new Msg(false, 'No response data');
@@ -37,7 +44,7 @@ class HttpUtil {
             return msg;
         } catch (error) {
             console.error('GET request failed:', error);
-            const errorMsg = new Msg(false, error.response?.data?.message || error.message || 'Request failed');
+            const errorMsg = this._errorToMsg(error);
             this._handleMsg(errorMsg);
             return errorMsg;
         }
@@ -51,7 +58,7 @@ class HttpUtil {
             return msg;
         } catch (error) {
             console.error('POST request failed:', error);
-            const errorMsg = new Msg(false, error.response?.data?.message || error.message || 'Request failed');
+            const errorMsg = this._errorToMsg(error);
             this._handleMsg(errorMsg);
             return errorMsg;
         }
@@ -824,12 +831,14 @@ class LanguageManager {
                 if (LanguageManager.isSupportLanguage(lang)) {
                     CookieManager.setCookie("lang", lang);
                 } else {
-                    CookieManager.setCookie("lang", "en-US");
-                    window.location.reload();
+                    // No reload here: if the cookie write is rejected
+                    // (cookies disabled), reloading loops forever.
+                    lang = "en-US";
+                    CookieManager.setCookie("lang", lang);
                 }
             } else {
-                CookieManager.setCookie("lang", "en-US");
-                window.location.reload();
+                lang = "en-US";
+                CookieManager.setCookie("lang", lang);
             }
         }
 
