@@ -913,8 +913,10 @@ func (s *ServerService) UpdateXray(version string) error {
 	// overwrites the flag, and a failed update must put it back.
 	xrayWasRunning := s.xrayService.IsXrayRunning()
 	xrayWasManuallyStopped := s.xrayService.IsManuallyStopped()
-	if err := s.StopXrayService(); err != nil {
+	if err := s.StopXrayService(); err != nil && xrayWasRunning {
 		logger.Warning("failed to stop xray before update:", err)
+		s.restoreXrayState(xrayWasRunning, xrayWasManuallyStopped)
+		return fmt.Errorf("failed to stop xray before update: %w", err)
 	}
 
 	// rollBackNewBinary undoes a failed start of the new binary:
