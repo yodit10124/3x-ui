@@ -285,15 +285,15 @@ func downloadVerifiedUpdateScript() (string, error) {
 // (L-12): a var so tests can point it at a local server.
 // panelVersionTimeout bounds the request, panelVersionMaxBodyBytes
 // bounds the response: one release object is a few dozen KiB at most.
-var panelReleasesURL = "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=1"
+var panelReleasesURL = "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=20"
 var panelVersionTimeout = 10 * time.Second
 var panelVersionMaxBodyBytes int64 = 1 << 20
 
 func fetchLatestPanelVersion() (string, error) {
 	client := &http.Client{Timeout: panelVersionTimeout}
-	// The fork publishes prereleases, and GitHub's /releases/latest endpoint
-	// only returns full releases, so list releases instead and take the
-	// newest one (the list is newest-first, prereleases included).
+	// Beta line: only beta.* prereleases count as panel updates, so
+	// list releases (newest-first) and take the newest beta tag;
+	// stable releases on the main line are ignored here.
 	resp, err := client.Get(panelReleasesURL)
 	if err != nil {
 		return "", err
@@ -315,10 +315,12 @@ func fetchLatestPanelVersion() (string, error) {
 	if err := json.Unmarshal(bodyBytes, &releases); err != nil {
 		return "", err
 	}
-	if len(releases) == 0 || releases[0].TagName == "" {
-		return "", fmt.Errorf("latest panel release tag is empty")
+	for _, release := range releases {
+		if strings.HasPrefix(release.TagName, "beta.") {
+			return release.TagName, nil
+		}
 	}
-	return releases[0].TagName, nil
+	return "", fmt.Errorf("no beta panel release found")
 }
 
 func resolveUpdateFolders() (string, string) {

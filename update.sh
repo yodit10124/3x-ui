@@ -1059,7 +1059,7 @@ config_update_sha256() {
     if [[ "${release}" == "alpine" ]]; then
         return 0
     fi
-    if [[ -z "${tag_version}" ]] || [[ ! "${tag_version}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+    if [[ -z "${tag_version}" ]] || [[ ! "${tag_version}" =~ ^(beta\.)?v[0-9A-Za-z._-]+$ ]]; then
         echo -e "${yellow}Warning: no valid release tag known, skipping update.sh SHA256 re-pin; panel web update will stay unavailable until XUI_UPDATE_SHA256 is set manually.${plain}"
         return 0
     fi
@@ -1104,10 +1104,10 @@ update_x-ui() {
 
     echo -e "${green}Downloading new x-ui version...${plain}"
 
-    tag_version=$(${curl_bin} -Ls "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=1" 2> /dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+    tag_version=$(${curl_bin} -Ls "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=20" 2> /dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' | grep -m1 '^beta\.')
     if [[ ! -n "$tag_version" ]]; then
         echo -e "${yellow}Trying to fetch version with IPv4...${plain}"
-        tag_version=$(${curl_bin} -4 -Ls "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=1" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+        tag_version=$(${curl_bin} -4 -Ls "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=20" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' | grep -m1 '^beta\.')
         if [[ ! -n "$tag_version" ]]; then
             _fail "ERROR: Failed to fetch x-ui version, it may be due to GitHub API restrictions, please try it later"
         fi
@@ -1115,7 +1115,7 @@ update_x-ui() {
     # The tag is interpolated into download URLs below; only a plain
     # release-tag shape is accepted (same check config_update_sha256
     # applies) so a malformed API response cannot redirect downloads.
-    if [[ ! "${tag_version}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+    if [[ ! "${tag_version}" =~ ^(beta\.)?v[0-9A-Za-z._-]+$ ]]; then
         _fail "ERROR: Invalid release tag from GitHub API: ${tag_version}"
     fi
     echo -e "Got x-ui latest version: ${tag_version}, beginning the installation..."

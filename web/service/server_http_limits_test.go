@@ -100,12 +100,12 @@ func TestFetchLatestPanelVersionLimits(t *testing.T) {
 	t.Cleanup(func() { panelReleasesURL = oldURL })
 
 	valid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`[{"tag_name":"v2.9.4-c6"}]`))
+		_, _ = w.Write([]byte(`[{"tag_name":"v2.9.4-c6"},{"tag_name":"beta.v2.9.4-c6"}]`))
 	}))
 	defer valid.Close()
 	panelReleasesURL = valid.URL
-	if got, err := fetchLatestPanelVersion(); err != nil || got != "v2.9.4-c6" {
-		t.Fatalf("fetchLatestPanelVersion(valid) = (%q, %v), want (v2.9.4-c6, nil)", got, err)
+	if got, err := fetchLatestPanelVersion(); err != nil || got != "beta.v2.9.4-c6" {
+		t.Fatalf("fetchLatestPanelVersion(valid) = (%q, %v), want (beta.v2.9.4-c6, nil)", got, err)
 	}
 
 	huge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

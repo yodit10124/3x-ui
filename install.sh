@@ -1090,7 +1090,7 @@ config_after_install() {
 # install still succeeds and the panel update stays unavailable until the
 # variable is set.
 config_update_sha256() {
-    if [[ -z "${tag_version}" ]] || [[ ! "${tag_version}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+    if [[ -z "${tag_version}" ]] || [[ ! "${tag_version}" =~ ^(beta\.)?v[0-9A-Za-z._-]+$ ]]; then
         echo -e "${yellow}Warning: no valid release tag known, skipping update.sh SHA256 pin; panel web update will stay unavailable until XUI_UPDATE_SHA256 is set manually.${plain}"
         return 0
     fi
@@ -1124,16 +1124,16 @@ install_x-ui() {
 
     # Download resources
     if [ $# == 0 ]; then
-        tag_version=$(curl -Ls "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=1" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+        tag_version=$(curl -Ls "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=20" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' | grep -m1 '^beta\.')
         if [[ ! -n "$tag_version" ]]; then
             echo -e "${yellow}Trying to fetch version with IPv4...${plain}"
-            tag_version=$(curl -4 -Ls "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=1" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+            tag_version=$(curl -4 -Ls "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=20" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' | grep -m1 '^beta\.')
             if [[ ! -n "$tag_version" ]]; then
                 echo -e "${red}Failed to fetch x-ui version, it may be due to GitHub API restrictions, please try it later${plain}"
                 exit 1
             fi
         fi
-        if [[ ! "${tag_version}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+        if [[ ! "${tag_version}" =~ ^(beta\.)?v[0-9A-Za-z._-]+$ ]]; then
             echo -e "${red}Invalid release tag from GitHub API: ${tag_version}${plain}"
             exit 1
         fi
@@ -1149,7 +1149,7 @@ install_x-ui() {
         # The tag is interpolated into download URLs below; only a
         # plain release-tag shape is accepted (same check
         # config_update_sha256 applies).
-        if [[ ! "${tag_version}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+        if [[ ! "${tag_version}" =~ ^(beta\.)?v[0-9A-Za-z._-]+$ ]]; then
             echo -e "${red}Invalid version format: ${tag_version} (expected a release tag like v2.9.4-c7). Exiting installation.${plain}"
             exit 1
         fi

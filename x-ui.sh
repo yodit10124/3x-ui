@@ -114,11 +114,11 @@ before_show_menu() {
 # shape is validated before it is interpolated into any URL.
 latest_release_tag() {
     local tag
-    tag=$(curl -fsSL --max-time 30 "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=1" 2> /dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-    if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
-        tag=$(curl -4 -fsSL --max-time 30 "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=1" 2> /dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+    tag=$(curl -fsSL --max-time 30 "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=20" 2> /dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' | grep -m1 '^beta\.')
+    if [[ ! "$tag" =~ ^(beta\.)?v[0-9A-Za-z._-]+$ ]]; then
+        tag=$(curl -4 -fsSL --max-time 30 "https://api.github.com/repos/yodit10124/3x-ui/releases?per_page=20" 2> /dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' | grep -m1 '^beta\.')
     fi
-    if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+    if [[ ! "$tag" =~ ^(beta\.)?v[0-9A-Za-z._-]+$ ]]; then
         return 1
     fi
     echo "$tag"
@@ -248,8 +248,8 @@ update_menu() {
 fetch_menu_script() {
     local version tag tmp
     version=$(${xui_folder}/x-ui -v 2> /dev/null)
-    tag="v${version}"
-    if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+    tag="beta.v${version}"
+    if [[ ! "$tag" =~ ^(beta\.)?v[0-9A-Za-z._-]+$ ]]; then
         echo -e "${yellow}Could not determine the installed version; using the latest release instead.${plain}"
         tag=$(latest_release_tag)
         if [[ $? -ne 0 || -z "$tag" ]]; then
