@@ -5,6 +5,7 @@ package database
 import (
 	"bytes"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -314,32 +315,55 @@ func ValidateImportedXrayConfig(dbPath string) error {
 	// L-4: validate the inbounds table row by row, too. The template
 	// check above only covers settings.xrayTemplateConfig; a crafted
 	// database could otherwise smuggle in an inbound whose protocol
-	// the panel never offers (e.g. dokodemo-door) or a bogus
-	// listen address or port, and it would run on the next start.
+	// the panel never offers (e.g. dokodemo-door), a bogus listen
+	// address or port, or — in its settings / streamSettings /
+	// sniffing JSON — a dialerProxy="api", a routing/dns Lua script
+	// or an xdrive transport, and it would run on the next start.
+	// The JSON blobs get the same deep scan as the template
+	// (config.ValidateXrayJSONSafety).
 	var inbounds []struct {
-		Tag      string
-		Protocol string
-		Listen   string
-		Port     int
+		Tag            string
+		Protocol       string
+		Listen         string
+		Port           int
+		Settings       string
+		StreamSettings string
+		Sniffing       string
 	}
-	if err := gdb.Raw("SELECT tag, protocol, listen, port FROM inbounds").Scan(&inbounds).Error; err != nil {
-		// No tag column (a very old backup) or no table at all:
-		// retry without the tag. A table without a tag column
-		// cannot hold a tag="api" row, so Tag stays "" and only the
-		// other checks apply; a missing table errors here too, which
-		// means there is nothing to validate.
-		if err := gdb.Raw("SELECT protocol, listen, port FROM inbounds").Scan(&inbounds).Error; err != nil {
-			return nil
+	// Old backups may lack the tag / stream_settings / sniffing (or
+	// even settings) columns; retry with progressively smaller
+	// projections. A table without a tag column cannot hold a
+	// tag="api" row, so Tag stays "" and only the other checks
+	// apply; a missing table errors on every projection, which
+	// means there is nothing to validate.
+	queries := []string{
+		"SELECT tag, protocol, listen, port, settings, stream_settings, sniffing FROM inbounds",
+		"SELECT tag, protocol, listen, port, settings, sniffing FROM inbounds",
+		"SELECT tag, protocol, listen, port, settings FROM inbounds",
+		"SELECT tag, protocol, listen, port FROM inbounds",
+		"SELECT protocol, listen, port, settings, stream_settings, sniffing FROM inbounds",
+		"SELECT protocol, listen, port, settings, sniffing FROM inbounds",
+		"SELECT protocol, listen, port, settings FROM inbounds",
+		"SELECT protocol, listen, port FROM inbounds",
+	}
+	loaded := false
+	for _, query := range queries {
+		inbounds = nil
+		if err := gdb.Raw(query).Scan(&inbounds).Error; err == nil {
+			loaded = true
+			break
 		}
 	}
+	if !loaded {
+		return nil
+	}
 	for _, in := range inbounds {
-		// Leftover 2: an imported inbound tagged "api" would collide
-		// with the built-in api inbound the panel injects into the
-		// template, and Xray would fail to start. Compared
-		// case-insensitively, matching the H-1 check in the template
-		// validator (config/xray_template.go). Panel-created inbounds
-		// can never hit this — their tags are server-generated
-		// (inbound-<port>) — so only the import path needs the check.
+		// An imported inbound tagged "api" would collide with the
+		// built-in api inbound the panel injects into the template,
+		// and Xray would fail to start. Compared case-insensitively.
+		// Panel-created inbounds can never hit this — their tags are
+		// server-generated (inbound-<port>) — so only the import path
+		// needs the check.
 		if strings.EqualFold(in.Tag, "api") {
 			return fmt.Errorf("imported inbound uses reserved tag %q", in.Tag)
 		}
@@ -351,6 +375,21 @@ func ValidateImportedXrayConfig(dbPath string) error {
 		}
 		if in.Port < 1 || in.Port > 65535 {
 			return fmt.Errorf("imported inbound has invalid port %d", in.Port)
+		}
+		for _, field := range []struct{ name, value string }{
+			{"settings", in.Settings},
+			{"streamSettings", in.StreamSettings},
+			{"sniffing", in.Sniffing},
+		} {
+			if strings.TrimSpace(field.value) == "" {
+				continue
+			}
+			if !json.Valid([]byte(field.value)) || !strings.HasPrefix(strings.TrimSpace(field.value), "{") {
+				return fmt.Errorf("imported inbound %s must be a JSON object", field.name)
+			}
+			if err := config.ValidateXrayJSONSafety(field.value); err != nil {
+				return fmt.Errorf("imported inbound %s: %w", field.name, err)
+			}
 		}
 	}
 	return nil

@@ -4,6 +4,7 @@ package service
 
 import (
 	"encoding/json"
+	"github.com/mhsanaei/3x-ui/v2/config"
 	"github.com/mhsanaei/3x-ui/v2/database"
 	"github.com/mhsanaei/3x-ui/v2/database/model"
 	"github.com/mhsanaei/3x-ui/v2/util/common"
@@ -187,6 +188,14 @@ func validateInboundFields(inbound *model.Inbound) error {
 		}
 		if !json.Valid([]byte(field.value)) || !strings.HasPrefix(strings.TrimSpace(field.value), "{") {
 			return common.NewErrorf("invalid inbound %s: must be a JSON object", field.name)
+		}
+		// Deep-scan the blob for the same escape hatches the template
+		// validator rejects (dialerProxy="api", routing/dns script,
+		// xdrive): a DB inbound is hot-added to the running Xray
+		// through the API, bypassing the runtime config check that
+		// only runs at process start.
+		if err := config.ValidateXrayJSONSafety(field.value); err != nil {
+			return common.NewErrorf("invalid inbound %s: %v", field.name, err)
 		}
 	}
 	return nil

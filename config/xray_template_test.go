@@ -39,13 +39,13 @@ func TestValidateXrayTemplateConfig(t *testing.T) {
 		{"invalid json", `not json`, true},
 
 		// H-3: api inbound listen.
-		{"api listen 127.0.0.1", `{"inbounds": [{"tag": "api", "listen": "127.0.0.1", "port": 62789}]}`, false},
-		{"api listen localhost", `{"inbounds": [{"tag": "api", "listen": "localhost", "port": 62789}]}`, false},
-		{"api listen ::1", `{"inbounds": [{"tag": "api", "listen": "::1", "port": 62789}]}`, false},
+		{"api listen 127.0.0.1", `{"inbounds": [{"tag": "api", "listen": "127.0.0.1", "port": 62789, "protocol": "tunnel", "settings": {"address": "127.0.0.1"}}]}`, false},
+		{"api listen localhost", `{"inbounds": [{"tag": "api", "listen": "localhost", "port": 62789, "protocol": "tunnel", "settings": {"address": "127.0.0.1"}}]}`, false},
+		{"api listen ::1", `{"inbounds": [{"tag": "api", "listen": "::1", "port": 62789, "protocol": "tunnel", "settings": {"address": "127.0.0.1"}}]}`, false},
 		{"api listen empty is 0.0.0.0", `{"inbounds": [{"tag": "api", "port": 62789}]}`, true},
 		{"api listen empty string", `{"inbounds": [{"tag": "api", "listen": "", "port": 62789}]}`, true},
 		{"api listen 0.0.0.0", `{"inbounds": [{"tag": "api", "listen": "0.0.0.0", "port": 62789}]}`, true},
-		{"non-api inbound may listen anywhere", `{"inbounds": [{"tag": "vless", "listen": "0.0.0.0", "port": 443}]}`, false},
+		{"non-api inbound may listen anywhere", `{"inbounds": [{"tag": "vless", "listen": "0.0.0.0", "port": 443, "protocol": "vless"}]}`, false},
 
 		// H-7: metrics.
 		{"metrics loopback", `{"metrics": {"listen": "127.0.0.1:11111"}}`, false},
@@ -201,10 +201,76 @@ func TestValidateXrayRuntimeConfig(t *testing.T) {
 		`{"routing": {"balancers": [{"tag": "b1", "selector": ["api"]}]}}`,
 		`{"outbounds": [{"tag": "d2", "protocol": "direct", "settings": {"redirect": "127.0.0.1:2053"}}]}`,
 		`{"outbounds": [{"tag": "x", "protocol": "tun"}]}`,
-		`{"inbounds": [{"tag": "api", "listen": "127.0.0.1", "port": 62789}, {"tag": "api", "listen": "127.0.0.1", "port": 62790}]}`,
+		`{"inbounds": [{"tag": "api", "listen": "127.0.0.1", "port": 62789, "protocol": "tunnel", "settings": {"address": "127.0.0.1"}}, {"tag": "api", "listen": "127.0.0.1", "port": 62790}]}`,
 	} {
 		if err := ValidateXrayRuntimeConfig(cfg); err == nil {
 			t.Errorf("runtime check should reject: %s", cfg)
 		}
+	}
+}
+
+// Deep-scan hardening: dialerProxy="api" at any depth, routing/dns
+// Lua script, xdrive transport, api.services allowlist, template
+// inbound protocol allowlist, freedom firewall allow-private.
+// Normal configurations (dialerProxy to a real outbound, WARP local
+// socks, finalmask, empty script/services) must keep passing.
+func TestValidateXrayDeepScan(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     string
+		wantErr bool
+	}{
+		{"dialerProxy api in outbound streamSettings", `{"outbounds": [{"tag": "x", "protocol": "vless", "streamSettings": {"sockopt": {"dialerProxy": "api"}}}]}`, true},
+		{"dialerProxy api at streamSettings root (DB inbound blob shape)", `{"network": "tcp", "sockopt": {"dialerProxy": "api"}}`, true},
+		{"dialerProxy api nested in finalmask", `{"outbounds": [{"tag": "x", "protocol": "freedom", "streamSettings": {"finalmask": {"udp": [{"type": "noise", "settings": {"sockopt": {"dialerProxy": "api"}}}]}}}]}`, true},
+		{"dialerProxy to normal outbound", `{"outbounds": [{"tag": "x", "protocol": "vless", "streamSettings": {"sockopt": {"dialerProxy": "warp-out"}}}]}`, false},
+		{"routing script", `{"routing": {"script": "return 'api'"}}`, true},
+		{"dns script", `{"dns": {"script": "function f() end"}}`, true},
+		{"empty routing script", `{"routing": {"script": ""}}`, false},
+		{"xdrive network", `{"inbounds": [{"tag": "x", "protocol": "vless", "streamSettings": {"network": "xdrive"}}]}`, true},
+		{"xdriveSettings key", `{"outbounds": [{"tag": "x", "protocol": "vless", "streamSettings": {"xdriveSettings": {"path": "/tmp"}}}]}`, true},
+		{"normal network", `{"inbounds": [{"tag": "x", "protocol": "vless", "streamSettings": {"network": "ws"}}]}`, false},
+		{"api services allowlisted", `{"api": {"tag": "api", "services": ["HandlerService", "LoggerService", "StatsService"]}}`, false},
+		{"api services empty", `{"api": {"tag": "api", "services": []}}`, false},
+		{"api services unknown", `{"api": {"tag": "api", "services": ["HandlerService", "RoutingService"]}}`, true},
+		{"template inbound tun", `{"inbounds": [{"tag": "x", "protocol": "tun"}]}`, true},
+		{"template inbound masque", `{"inbounds": [{"tag": "x", "protocol": "masque"}]}`, true},
+		{"template inbound dokodemo-door", `{"inbounds": [{"tag": "x", "protocol": "dokodemo-door"}]}`, true},
+		{"template inbound unknown protocol", `{"inbounds": [{"tag": "x", "protocol": "unknown"}]}`, true},
+		{"template inbound socks", `{"inbounds": [{"tag": "x", "protocol": "socks"}]}`, false},
+		{"template inbound hysteria2", `{"inbounds": [{"tag": "x", "protocol": "hysteria2"}]}`, false},
+		{"template inbound mixed", `{"inbounds": [{"tag": "x", "protocol": "mixed"}]}`, false},
+		{"freedom firewall allow private", `{"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"firewall": [{"action": "allow", "ip": ["geoip:private"]}]}}]}`, true},
+		{"direct firewall allow private CIDR", `{"outbounds": [{"tag": "direct", "protocol": "direct", "settings": {"firewall": [{"action": "allow", "ip": ["192.168.0.0/16"]}]}}]}`, true},
+		{"freedom firewall block private", `{"outbounds": [{"tag": "blocked", "protocol": "freedom", "settings": {"firewall": [{"action": "block", "ip": ["geoip:private"]}]}}]}`, false},
+		{"freedom firewall allow public", `{"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"firewall": [{"action": "allow", "ip": ["8.8.8.8/32"]}]}}]}`, false},
+		{"warp local socks outbound", `{"outbounds": [{"tag": "warp", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 40000}]}}]}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateXrayTemplateConfig(tc.cfg)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error, got pass")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("expected pass, got %v", err)
+			}
+		})
+	}
+
+	// Runtime validation must still allow DB tunnel inbounds, but
+	// the deep scan applies there too.
+	if err := ValidateXrayRuntimeConfig(`{"inbounds": [{"tag": "panel", "protocol": "tunnel", "settings": {"address": "127.0.0.1"}}]}`); err != nil {
+		t.Fatalf("runtime tunnel inbound should pass, got %v", err)
+	}
+	if err := ValidateXrayRuntimeConfig(`{"inbounds": [{"tag": "panel", "protocol": "vless", "streamSettings": {"sockopt": {"dialerProxy": "api"}}}]}`); err == nil {
+		t.Fatalf("runtime dialerProxy api should be rejected")
+	}
+	// Standalone blob scan (DB inbound settings/streamSettings).
+	if err := ValidateXrayJSONSafety(`{"clients": [], "sockopt": {"dialerProxy": "api"}}`); err == nil {
+		t.Fatalf("blob dialerProxy api should be rejected")
+	}
+	if err := ValidateXrayJSONSafety(`{"network": "tcp", "sockopt": {"dialerProxy": "warp-out"}}`); err != nil {
+		t.Fatalf("blob normal dialerProxy should pass, got %v", err)
 	}
 }

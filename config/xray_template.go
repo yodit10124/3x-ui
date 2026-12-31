@@ -48,6 +48,18 @@ import (
 //   - a non-empty reverse section (bridges/portals) is rejected.
 //   - routing: any rule matching geoip:private (in "ip" or "source") whose
 //     outboundTag is not "blocked" is rejected.
+//   - deep scan of the whole JSON (ValidateXrayJSONSafety): no
+//     dialerProxy may target "api" at any depth, routing.script /
+//     dns.script (Lua) must be empty, and the xdrive transport
+//     (network "xdrive" or any xdriveSettings key) is rejected — the
+//     panel offers none of these, and each can hand proxy traffic to
+//     the api handler or the local filesystem.
+//   - api.services is allowlisted to Handler/Logger/StatsService.
+//   - template inbound protocols are allowlisted (template check
+//     only); tun/masque/dokodemo-door/unknown are rejected, tunnel
+//     only for the built-in api inbound.
+//   - a freedom/direct firewall rule must not explicitly allow
+//     geoip:private traffic.
 //   - routing: no rule may send traffic to outboundTag "api" — Commander
 //     registers itself as the outbound handler for that tag, so such a
 //     rule hands proxy traffic to the gRPC API just like loopback -> api
@@ -344,10 +356,212 @@ var allowedOutboundProtocols = map[string]bool{
 	"wireguard":   true,
 }
 
+// allowedTemplateInboundProtocols is every inbound protocol a
+// hand-written template may use: the panel's own protocols plus
+// "socks" (the panel's "mixed" covers it in the UI, but templates
+// written by hand use the plain name). Forwarding/filesystem-class
+// protocols (dokodemo-door, tun, masque) and anything unknown are
+// rejected, mirroring allowedOutboundProtocols: a future Xray
+// inbound protocol must be reviewed here before it can enter
+// through a template or an imported database. The built-in api
+// inbound's "tunnel" is the sole exception, checked separately.
+var allowedTemplateInboundProtocols = map[string]bool{
+	"http":        true,
+	"hysteria":    true,
+	"hysteria2":   true,
+	"mixed":       true,
+	"shadowsocks": true,
+	"socks":       true,
+	"trojan":      true,
+	"vless":       true,
+	"vmess":       true,
+	"wireguard":   true,
+}
+
+// ValidateXrayJSONSafety deep-scans one JSON text (a full template, a
+// merged runtime config, or a single inbound settings /
+// streamSettings / sniffing blob from the database) for
+// configuration-layer escape hatches that can hide at any depth and
+// that the modelled checks in validateXrayConfig cannot see:
+//
+//   - any "dialerProxy" key whose value is "api": sockopt.dialerProxy
+//     dials through another outbound handler by tag, and Commander
+//     registers itself as the "api" handler, so dialerProxy="api"
+//     hands proxy traffic to the unauthenticated gRPC API exactly
+//     like loopback -> api does. It appears under
+//     streamSettings.sockopt in a template, but at the root of a DB
+//     inbound's streamSettings blob ("sockopt" is a direct child
+//     there), and can nest inside finalmask and elsewhere — hence
+//     the key is matched wherever it appears. dialerProxy to any
+//     other tag (a normal proxy chain) is untouched.
+//   - a non-empty "script" under a "routing" or "dns" object: the
+//     Lua scripting hooks can rewrite routing/DNS decisions and
+//     return the api outbound; the panel has no UI for them.
+//   - the xdrive transport: "network":"xdrive" or any
+//     "xdriveSettings" key. It maps a local path as a transport
+//     (directory creation, file read/write/delete); the panel does
+//     not offer it.
+//
+// Field names are compared case-sensitively, as Xray's JSON loader
+// does; tag values are exact ("api" only — "API" names no handler).
+func ValidateXrayJSONSafety(raw string) error {
+	var value any
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return fmt.Errorf("invalid JSON: %w", err)
+	}
+	return scanXrayJSONSafety(value, "")
+}
+
+func scanXrayJSONSafety(value any, parentKey string) error {
+	switch v := value.(type) {
+	case []any:
+		for _, item := range v {
+			if err := scanXrayJSONSafety(item, parentKey); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		if _, ok := v["xdriveSettings"]; ok {
+			return fmt.Errorf("xray configuration must not contain xdriveSettings")
+		}
+		if dialerProxy, ok := v["dialerProxy"].(string); ok && dialerProxy == "api" {
+			return fmt.Errorf("xray dialerProxy must not target the api outbound")
+		}
+		if network, ok := v["network"].(string); ok && strings.EqualFold(strings.TrimSpace(network), "xdrive") {
+			return fmt.Errorf("xray configuration must not use the xdrive transport")
+		}
+		if parentKey == "routing" || parentKey == "dns" {
+			if script, ok := v["script"]; ok && !isEmptyJSONValue(script) {
+				return fmt.Errorf("xray %s.script must be empty or absent", parentKey)
+			}
+		}
+		for key, item := range v {
+			if err := scanXrayJSONSafety(item, key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// isEmptyJSONValue reports whether a decoded JSON value carries no
+// content: null, a blank string, or an empty array/object.
+func isEmptyJSONValue(value any) bool {
+	switch v := value.(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(v) == ""
+	case []any:
+		return len(v) == 0
+	case map[string]any:
+		return len(v) == 0
+	}
+	return false
+}
+
+// allowedAPIServices is the api.services allowlist: the three
+// services the shipped template enables and the panel uses
+// (Handler/Stats) or has always shipped (Logger). Any other
+// Commander service (routing, observatory, ...) widens the
+// unauthenticated loopback gRPC surface beyond what has been
+// reviewed, so it is rejected until added here deliberately. A
+// missing or empty services list stays allowed: it only ever
+// narrows the surface.
+var allowedAPIServices = map[string]bool{
+	"HandlerService": true,
+	"LoggerService":  true,
+	"StatsService":   true,
+}
+
+func validateAPIServices(raw string) error {
+	var root map[string]any
+	if err := json.Unmarshal([]byte(raw), &root); err != nil {
+		return fmt.Errorf("xray template config invalid: %w", err)
+	}
+	apiValue, ok := root["api"]
+	if !ok || apiValue == nil {
+		return nil
+	}
+	apiObject, ok := apiValue.(map[string]any)
+	if !ok {
+		return fmt.Errorf("xray api must be an object")
+	}
+	servicesValue, ok := apiObject["services"]
+	if !ok || servicesValue == nil {
+		return nil
+	}
+	services, ok := servicesValue.([]any)
+	if !ok {
+		return fmt.Errorf("xray api.services must be an array")
+	}
+	for _, item := range services {
+		service, ok := item.(string)
+		if !ok || !allowedAPIServices[service] {
+			return fmt.Errorf("xray api.services contains unsupported service %v", item)
+		}
+	}
+	return nil
+}
+
+// validateFreedomFirewallPrivateAllow rejects a freedom/direct
+// outbound whose firewall explicitly allows geoip:private traffic.
+// The routing check already refuses a geoip:private rule routed
+// anywhere but "blocked"; an explicit allow-private firewall rule on
+// the direct outbound is the same intent expressed one layer down,
+// and combined with a catch-all rule above the blocked rule (which
+// the routing check cannot see) it re-opens the private-network
+// path. Block rules and allow rules for public ranges are untouched,
+// as is a firewall with no ip matcher (plain direct semantics).
+func validateFreedomFirewallPrivateAllow(settings json.RawMessage) error {
+	if len(settings) == 0 {
+		return nil
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(settings, &object); err != nil {
+		return err
+	}
+	firewallRaw, ok := object["firewall"]
+	if !ok || len(firewallRaw) == 0 {
+		return nil
+	}
+	var rules []map[string]json.RawMessage
+	if err := json.Unmarshal(firewallRaw, &rules); err != nil {
+		return fmt.Errorf("xray freedom firewall must be an array: %w", err)
+	}
+	for i, rule := range rules {
+		var action string
+		if raw, ok := rule["action"]; ok {
+			if err := json.Unmarshal(raw, &action); err != nil {
+				return fmt.Errorf("xray freedom firewall rule %d has invalid action: %w", i, err)
+			}
+		}
+		if action != "allow" {
+			continue
+		}
+		if raw, ok := rule["ip"]; ok && containsGeoIPPrivate(raw) {
+			return fmt.Errorf("xray freedom firewall rule %d must not allow geoip:private traffic", i)
+		}
+	}
+	return nil
+}
+
 func validateXrayConfig(raw string, checkInboundProtocols bool) error {
 	var cfg xrayTemplateCheck
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return fmt.Errorf("xray template config invalid: %w", err)
+	}
+
+	// Deep scan for the escape hatches the modelled struct above
+	// cannot see (dialerProxy="api" at any depth, routing/dns Lua
+	// script, xdrive), plus the api.services allowlist. Both run for
+	// the template and the merged runtime config alike: the runtime
+	// config is where DB inbounds' streamSettings land.
+	if err := ValidateXrayJSONSafety(raw); err != nil {
+		return err
+	}
+	if err := validateAPIServices(raw); err != nil {
+		return err
 	}
 
 	// H1: log paths must stay inside the panel log folder.
@@ -398,31 +612,34 @@ func validateXrayConfig(raw string, checkInboundProtocols bool) error {
 		}
 	}
 
-	// H-7 (template only): forwarding-class inbounds.
+	// H-7 (template only): inbound protocol allowlist. The runtime
+	// check skips this because panel-managed (DB) inbounds may use
+	// "tunnel" and the other panel protocols; a hand-written template
+	// gets the allowlist, with tunnel reserved for the built-in api
+	// inbound (the shipped default template uses tunnel for api,
+	// pointing at 127.0.0.1 — a retargeted api tunnel is rejected).
 	if checkInboundProtocols {
 		for _, inbound := range cfg.Inbounds {
-			switch strings.ToLower(inbound.Protocol) {
-			case "dokodemo-door":
-				return fmt.Errorf("xray template must not contain a dokodemo-door inbound (tag %q)", inbound.Tag)
-			case "tunnel":
-				if inbound.Tag == "api" {
-					// The shipped default template uses tunnel for the
-					// api inbound, pointing at 127.0.0.1. Keep allowing
-					// that, but reject a retargeted api tunnel.
-					if len(inbound.Settings) > 0 {
-						var settings struct {
-							Address string `json:"address"`
-						}
-						if err := json.Unmarshal(inbound.Settings, &settings); err != nil {
-							return fmt.Errorf("xray api inbound has invalid settings: %w", err)
-						}
-						if addr := strings.TrimSpace(settings.Address); addr != "" && !isLoopbackListen(addr) {
-							return fmt.Errorf("xray api tunnel inbound must forward to a loopback address, got %q", addr)
-						}
-					}
-					continue
+			protocol := strings.ToLower(strings.TrimSpace(inbound.Protocol))
+			if protocol == "tunnel" {
+				if inbound.Tag != "api" {
+					return fmt.Errorf("xray template must not contain a tunnel inbound (tag %q); only the built-in api inbound may use tunnel", inbound.Tag)
 				}
-				return fmt.Errorf("xray template must not contain a tunnel inbound (tag %q); only the built-in api inbound may use tunnel", inbound.Tag)
+				if len(inbound.Settings) > 0 {
+					var settings struct {
+						Address string `json:"address"`
+					}
+					if err := json.Unmarshal(inbound.Settings, &settings); err != nil {
+						return fmt.Errorf("xray api inbound has invalid settings: %w", err)
+					}
+					if addr := strings.TrimSpace(settings.Address); addr != "" && !isLoopbackListen(addr) {
+						return fmt.Errorf("xray api tunnel inbound must forward to a loopback address, got %q", addr)
+					}
+				}
+				continue
+			}
+			if !allowedTemplateInboundProtocols[protocol] {
+				return fmt.Errorf("xray template inbound (tag %q) uses unsupported protocol %q", inbound.Tag, inbound.Protocol)
 			}
 		}
 	}
@@ -461,6 +678,9 @@ func validateXrayConfig(raw string, checkInboundProtocols bool) error {
 			}
 			if strings.TrimSpace(settings.Redirect) != "" {
 				return fmt.Errorf("xray %s outbound must not set redirect (got %q)", outbound.Protocol, settings.Redirect)
+			}
+			if err := validateFreedomFirewallPrivateAllow(outbound.Settings); err != nil {
+				return err
 			}
 		case strings.EqualFold(outbound.Protocol, "loopback"):
 			if len(outbound.Settings) == 0 {
