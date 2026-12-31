@@ -17,11 +17,10 @@ func (s *InboundService) AddTraffic(inboundTraffics []*xray.Traffic, clientTraff
 	db := database.GetDB()
 	tx := db.Begin()
 
+	committed := false
 	defer func() {
-		if err != nil {
+		if !committed {
 			tx.Rollback()
-		} else {
-			tx.Commit()
 		}
 	}()
 	err = s.addInboundTraffic(tx, inboundTraffics)
@@ -33,28 +32,32 @@ func (s *InboundService) AddTraffic(inboundTraffics []*xray.Traffic, clientTraff
 		return false, false, err
 	}
 
-	needRestart0, count, err := s.autoRenewClients(tx)
-	if err != nil {
-		logger.Warning("Error in renew clients:", err)
+	needRestart0, count, renewErr := s.autoRenewClients(tx)
+	if renewErr != nil {
+		logger.Warning("Error in renew clients:", renewErr)
 	} else if count > 0 {
 		logger.Debugf("%v clients renewed", count)
 	}
 
 	disabledClientsCount := int64(0)
-	needRestart1, count, err := s.disableInvalidClients(tx)
-	if err != nil {
-		logger.Warning("Error in disabling invalid clients:", err)
+	needRestart1, count, disableErr := s.disableInvalidClients(tx)
+	if disableErr != nil {
+		logger.Warning("Error in disabling invalid clients:", disableErr)
 	} else if count > 0 {
 		logger.Debugf("%v clients disabled", count)
 		disabledClientsCount = count
 	}
 
-	needRestart2, count, err := s.disableInvalidInbounds(tx)
-	if err != nil {
-		logger.Warning("Error in disabling invalid inbounds:", err)
+	needRestart2, count, disableInboundErr := s.disableInvalidInbounds(tx)
+	if disableInboundErr != nil {
+		logger.Warning("Error in disabling invalid inbounds:", disableInboundErr)
 	} else if count > 0 {
 		logger.Debugf("%v inbounds disabled", count)
 	}
+	if err := tx.Commit().Error; err != nil {
+		return false, false, err
+	}
+	committed = true
 	return needRestart0 || needRestart1 || needRestart2, disabledClientsCount > 0, nil
 }
 
@@ -142,6 +145,7 @@ func (s *InboundService) addClientTraffic(tx *gorm.DB, traffics []*xray.ClientTr
 	err = tx.Save(dbClientTraffics).Error
 	if err != nil {
 		logger.Warning("AddClientTraffic update data ", err)
+		return err
 	}
 
 	return nil

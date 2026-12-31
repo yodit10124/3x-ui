@@ -127,20 +127,20 @@
         delayedStart: false,
         reset: 0,
         ok() {
-            clients = [];
-            method = clientsBulkModal.emailMethod;
+            let clients = [];
+            let method = clientsBulkModal.emailMethod;
             if (method > 1) {
-                start = clientsBulkModal.firstNum;
-                end = clientsBulkModal.lastNum + 1;
+                let start = clientsBulkModal.firstNum;
+                let end = clientsBulkModal.lastNum + 1;
             } else {
-                start = 0;
-                end = clientsBulkModal.quantity;
+                let start = 0;
+                let end = clientsBulkModal.quantity;
             }
-            prefix = (method > 0 && clientsBulkModal.emailPrefix.length > 0) ? clientsBulkModal.emailPrefix : "";
-            useNum = (method > 1);
-            postfix = (method > 2 && clientsBulkModal.emailPostfix.length > 0) ? clientsBulkModal.emailPostfix : "";
+            let prefix = (method > 0 && clientsBulkModal.emailPrefix.length > 0) ? clientsBulkModal.emailPrefix : "";
+            let useNum = (method > 1);
+            let postfix = (method > 2 && clientsBulkModal.emailPostfix.length > 0) ? clientsBulkModal.emailPostfix : "";
             for (let i = start; i < end; i++) {
-                newClient = clientsBulkModal.newClient(clientsBulkModal.dbInbound.protocol);
+                let newClient = clientsBulkModal.newClient(clientsBulkModal.dbInbound.protocol);
                 if (method == 4) newClient.email = "";
                 newClient.email += useNum ? prefix + i.toString() + postfix : prefix + postfix;
                 newClient.security = clientsBulkModal.security;

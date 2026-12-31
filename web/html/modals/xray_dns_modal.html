@@ -108,7 +108,7 @@
             this.dnsServer = dnsObj;
             break;
           case 'object':
-            this.dnsServer = dnsServer;
+            this.dnsServer = JSON.parse(JSON.stringify(dnsServer));
             break;
         }
       } else {

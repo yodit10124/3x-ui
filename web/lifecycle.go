@@ -10,6 +10,7 @@ import (
 	"github.com/robfig/cron/v3"
 	"net"
 	"strconv"
+	"time"
 )
 
 // Start initializes and starts the web server with configured settings, routes, and background jobs.
@@ -109,7 +110,12 @@ func (s *Server) Stop() error {
 	var err1 error
 	var err2 error
 	if s.httpServer != nil {
-		err1 = s.httpServer.Shutdown(s.ctx)
+		// s.ctx was just cancelled above; Shutdown needs a fresh
+		// bounded context or it returns immediately and in-flight
+		// requests are cut off by the listener close below.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err1 = s.httpServer.Shutdown(ctx)
+		cancel()
 	}
 	if s.listener != nil {
 		err2 = s.listener.Close()

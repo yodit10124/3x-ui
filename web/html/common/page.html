@@ -15,9 +15,9 @@
     document.documentElement.style.background = dark ? '#0a1626' : '#f3f6f9';
     document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
   </script>
-  <link rel="stylesheet" href="{{ .base_path }}assets/ant-design-vue/antd.min.css?{{ .cur_ver }}">
-  <link rel="stylesheet" href="{{ .base_path }}assets/css/custom.min.css?{{ .cur_ver }}">
-  <link rel="stylesheet" href="{{ .base_path }}assets/css/panel-theme.css?{{ .cur_ver }}&pt=20261231-03">
+  <link rel="stylesheet" href="{{ .base_path }}assets/ant-design-vue/antd.min.css?{{ .asset_ver }}">
+  <link rel="stylesheet" href="{{ .base_path }}assets/css/custom.min.css?{{ .asset_ver }}">
+  <link rel="stylesheet" href="{{ .base_path }}assets/css/panel-theme.css?{{ .asset_ver }}&pt=20261231-04">
   <style>
     [v-cloak] {
       display: none;
@@ -93,18 +93,18 @@
   {{ end }}
 
   {{ define "page/body_scripts" }}
-  <script src="{{ .base_path }}assets/vue/vue.min.js?{{ .cur_ver }}"></script>
-  <script src="{{ .base_path }}assets/moment/moment.min.js?{{ .cur_ver }}"></script>
-  <script src="{{ .base_path }}assets/ant-design-vue/antd.min.js?{{ .cur_ver }}"></script>
-  <script src="{{ .base_path }}assets/axios/axios.min.js?{{ .cur_ver }}"></script>
-  <script src="{{ .base_path }}assets/qs/qs.min.js?{{ .cur_ver }}"></script>
-  <script src="{{ .base_path }}assets/js/axios-init.js?{{ .cur_ver }}&pt=20261231-03"></script>
-  <script src="{{ .base_path }}assets/js/util/index.js?{{ .cur_ver }}&pt=20261231-03"></script>
+  <script src="{{ .base_path }}assets/vue/vue.min.js?{{ .asset_ver }}"></script>
+  <script src="{{ .base_path }}assets/moment/moment.min.js?{{ .asset_ver }}"></script>
+  <script src="{{ .base_path }}assets/ant-design-vue/antd.min.js?{{ .asset_ver }}"></script>
+  <script src="{{ .base_path }}assets/axios/axios.min.js?{{ .asset_ver }}"></script>
+  <script src="{{ .base_path }}assets/qs/qs.min.js?{{ .asset_ver }}"></script>
+  <script src="{{ .base_path }}assets/js/axios-init.js?{{ .asset_ver }}&pt=20261231-04"></script>
+  <script src="{{ .base_path }}assets/js/util/index.js?{{ .asset_ver }}&pt=20261231-04"></script>
   <script>
     const basePath = '{{ .base_path }}';
     axios.defaults.baseURL = basePath;
   </script>
-  <script src="{{ .base_path }}assets/js/websocket.js?{{ .cur_ver }}&pt=20261231-03"></script>
+  <script src="{{ .base_path }}assets/js/websocket.js?{{ .asset_ver }}&pt=20261231-04"></script>
   {{ end }}
 
   {{ define "page/body_end" }}

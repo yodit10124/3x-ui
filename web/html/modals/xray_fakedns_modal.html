@@ -41,7 +41,7 @@
       this.confirm = confirm;
       this.visible = true;
       if (isEdit) {
-        this.fakeDns = fakeDns;
+        this.fakeDns = JSON.parse(JSON.stringify(fakeDns));
       } else {
         this.fakeDns = {
           ...fakednsDefaultData

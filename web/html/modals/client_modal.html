@@ -50,10 +50,10 @@
             this.index = index === null ? this.clients.length : index;
             this.delayedStart = false;
             if (isEdit) {
-                if (this.clients[index].expiryTime < 0) {
+                if (this.this.clients[index].expiryTime < 0) {
                     this.delayedStart = true;
                 }
-                this.oldClientId = this.getClientId(dbInbound.protocol, clients[index]);
+                this.oldClientId = this.getClientId(dbInbound.protocol, this.clients[index]);
             } else {
                 this.addClient(this.inbound, this.clients);
             }
@@ -81,7 +81,7 @@
                 case Protocols.TROJAN:
                     return clients.push(new Inbound.TrojanSettings.Trojan());
                 case Protocols.SHADOWSOCKS:
-                    return clients.push(new Inbound.ShadowsocksSettings.Shadowsocks(clients[0].method, RandomUtil
+                    return clients.push(new Inbound.ShadowsocksSettings.Shadowsocks(clients[0] ? clients[0].method : inbound.settings.method, RandomUtil
                         .randomShadowsocksPassword(inbound.settings.method)));
                 case Protocols.HYSTERIA:
                     return clients.push(new Inbound.HysteriaSettings.Hysteria());

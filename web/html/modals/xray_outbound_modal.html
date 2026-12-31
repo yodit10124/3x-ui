@@ -74,6 +74,10 @@
                     if (this.isJsonString(value)) {
                         this.outbound = Outbound.fromJson(JSON.parse(value));
                         this.check();
+                    } else {
+                        // Invalid JSON must block OK instead of silently
+                        // submitting the previous valid outbound.
+                        this.isValid = false;
                     }
                 });
                 this.activeKey = '2';

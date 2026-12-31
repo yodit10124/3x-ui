@@ -207,20 +207,21 @@ func (s *SettingService) GetAllSetting() (*entity.AllSetting, error) {
 
 func (s *SettingService) ResetSettings() error {
 	db := database.GetDB()
-	err := db.Where("1 = 1").Delete(model.Setting{}).Error
-	if err != nil {
-		return err
-	}
-	// L-2: this used to be a dead query — Model+Where with no
-	// Delete/Update/Find executes no SQL, so `x-ui setting -reset`
-	// reported success while the admin account survived. A reset
-	// that leaves the admin (and their live sessions) behind is not
-	// a reset: delete the users and their login sessions too. The
-	// panel recreates a default admin on next start (initUser).
-	if err := db.Where("1 = 1").Delete(model.User{}).Error; err != nil {
-		return err
-	}
-	return db.Where("1 = 1").Delete(model.LoginSession{}).Error
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("1 = 1").Delete(model.Setting{}).Error; err != nil {
+			return err
+		}
+		// L-2: this used to be a dead query — Model+Where with no
+		// Delete/Update/Find executes no SQL, so `x-ui setting -reset`
+		// reported success while the admin account survived. A reset
+		// that leaves the admin (and their live sessions) behind is not
+		// a reset: delete the users and their login sessions too. The
+		// panel recreates a default admin on next start (initUser).
+		if err := tx.Where("1 = 1").Delete(model.User{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("1 = 1").Delete(model.LoginSession{}).Error
+	})
 }
 
 func (s *SettingService) getSetting(key string) (*model.Setting, error) {

@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/http"
@@ -198,8 +200,13 @@ func html(c *gin.Context, name string, title string, data gin.H) {
 
 // getContext adds version and other context data to the provided gin.H.
 func getContext(h gin.H) gin.H {
+	// asset_ver is an opaque cache stamp derived from the version:
+	// asset URLs on the public login page must not disclose the exact
+	// panel version, but must still change every release.
+	sum := sha256.Sum256([]byte(config.GetVersion()))
 	a := gin.H{
-		"cur_ver": config.GetVersion(),
+		"cur_ver":   config.GetVersion(),
+		"asset_ver": hex.EncodeToString(sum[:6]),
 	}
 	for key, value := range h {
 		a[key] = value

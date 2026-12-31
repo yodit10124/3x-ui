@@ -73,7 +73,7 @@
             this.confirm = confirm;
             this.visible = true;
             if (isEdit) {
-                balancerModal.balancer = balancer;
+                balancerModal.balancer = JSON.parse(JSON.stringify(balancer));
             } else {
                 balancerModal.balancer = {
                     tag: '',
@@ -82,7 +82,7 @@
                     fallbackTag: ''
                 };
             }
-            this.balancerTags = balancerTags.filter((tag) => tag != balancer.tag);
+            this.balancerTags = balancerTags.filter((tag) => !balancer || tag != balancer.tag);
             this.outboundTags = app.templateSettings.outbounds.filter((o) => !ObjectUtil.isEmpty(o.tag)).map(obj =>
                 obj.tag);
             this.isEdit = isEdit;
