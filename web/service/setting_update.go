@@ -23,6 +23,10 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting) error {
 	pairs := make([]keyValue, 0, len(fields))
 	for _, field := range fields {
 		key := field.Tag.Get("json")
+		// Runtime-only response fields are not database settings.
+		if key == "" || key == "-" || key == "mustChangePassword" {
+			continue
+		}
 		fieldV := v.FieldByName(field.Name)
 		value := fmt.Sprint(fieldV.Interface())
 		// M7: GetAllSetting returns "******" for secret settings; a

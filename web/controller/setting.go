@@ -55,6 +55,7 @@ func (a *SettingController) getAllSetting(c *gin.Context) {
 		jsonMsg(c, I18nWeb(c, "pages.settings.toasts.getSettings"), err)
 		return
 	}
+	allSetting.MustChangePassword = mustChangePassword(session.GetLoginUser(c))
 	jsonObj(c, allSetting, nil)
 }
 
@@ -109,6 +110,12 @@ func (a *SettingController) updateUser(c *gin.Context) {
 	resetLoginFailures(rateLimitKey)
 	if form.NewUsername == "" || form.NewPassword == "" {
 		jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifyUserError"), errors.New(I18nWeb(c, "pages.settings.toasts.userPassMustBeNotEmpty")))
+		return
+	}
+	// Never let the well-known default pair be restored: it would
+	// re-enter the restricted state the change is meant to leave.
+	if form.NewUsername == "admin" && form.NewPassword == "admin" {
+		jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifyUserError"), errors.New("admin/admin is not allowed; choose a different password"))
 		return
 	}
 	hashedPassword, err := a.userService.UpdateUser(user.Id, form.NewUsername, form.NewPassword)

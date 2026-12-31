@@ -211,6 +211,14 @@ func (w *WebSocketController) HandleWebSocket(c *gin.Context) {
 		c.AbortWithStatus(http.StatusUnauthorized)
 		return
 	}
+	// A restricted admin/admin session gets no live status stream
+	// either; after the password change the refreshed session
+	// reconnects normally.
+	if mustChangePassword(user) {
+		logger.Warningf("Blocked WebSocket connection for default-credential user from %s", getRemoteIp(c))
+		c.AbortWithStatus(http.StatusForbidden)
+		return
+	}
 
 	conn, err := w.upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {

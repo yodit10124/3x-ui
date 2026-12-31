@@ -285,8 +285,12 @@ func (a *IndexController) login(c *gin.Context) {
 
 	resetLoginFailures(getRemoteIp(c))
 	logger.Infof("%s logged in successfully, Ip Address: %s\n", safeUser, getRemoteIp(c))
-	// H2: warn loudly while the well-known default credentials are still in use.
-	if form.Username == "admin" && form.Password == "admin" {
+	// H2: while the well-known default credentials are still in
+	// use the session is restricted to the password-change flow
+	// (checkLogin/checkAPIAuth); tell the login page so it lands
+	// on Settings directly.
+	mustChange := a.userService.MustChangePassword(user)
+	if mustChange {
 		logger.Warning("SECURITY: the panel is still using the default admin/admin credentials - change them immediately in Settings")
 	}
 
@@ -297,7 +301,8 @@ func (a *IndexController) login(c *gin.Context) {
 	}
 
 	logger.Infof("%s logged in successfully", safeUser)
-	jsonMsg(c, I18nWeb(c, "pages.login.toasts.successLogin"), nil)
+	jsonMsgObj(c, I18nWeb(c, "pages.login.toasts.successLogin"),
+		gin.H{"mustChangePassword": mustChange}, nil)
 }
 
 // logout handles user logout by clearing the session and redirecting to the login page.

@@ -32,6 +32,10 @@ type AllSetting struct {
 	WsTrustedOrigins string `json:"wsTrustedOrigins" form:"wsTrustedOrigins"` // Comma-separated external origins allowed to open a WebSocket
 	GeoMaxFileSizeMB int    `json:"geoMaxFileSizeMB" form:"geoMaxFileSizeMB"` // Max Geo file download size in MiB (min 1)
 	SessionMaxAge    int    `json:"sessionMaxAge" form:"sessionMaxAge"`       // Session maximum age in minutes
+	// MustChangePassword is runtime-only response state (the
+	// session is still on admin/admin), never a stored setting:
+	// UpdateAllSetting skips it explicitly.
+	MustChangePassword bool `json:"mustChangePassword" form:"-"`
 
 	// UI settings
 	PageSize    int    `json:"pageSize" form:"pageSize"`       // Number of items per page in lists

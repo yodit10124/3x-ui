@@ -140,7 +140,7 @@
         this.loadingStates.spinning = true;
         const msg = await HttpUtil.post('/login', this.user);
         if (msg.success) {
-          location.href = basePath + 'panel/';
+          location.href = basePath + (msg.obj && msg.obj.mustChangePassword ? 'panel/settings' : 'panel/');
         } else if (msg.obj && msg.obj.twoFactorRequired) {
           this.twoFactorEnable = true;
           this.$nextTick(() => {

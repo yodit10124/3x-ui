@@ -4,9 +4,12 @@ package controller
 
 import (
 	"net/http"
+	"strings"
 
+	"github.com/mhsanaei/3x-ui/v2/database/model"
 	"github.com/mhsanaei/3x-ui/v2/logger"
 	"github.com/mhsanaei/3x-ui/v2/web/locale"
+	"github.com/mhsanaei/3x-ui/v2/web/service"
 	"github.com/mhsanaei/3x-ui/v2/web/session"
 
 	"github.com/gin-gonic/gin"
@@ -14,6 +17,42 @@ import (
 
 // BaseController provides common functionality for all controllers, including authentication checks.
 type BaseController struct{}
+
+const mustChangePasswordMessage = "The panel is still using the default admin/admin credentials. Change the administrator password before continuing."
+
+// mustChangePassword reports whether the session user is restricted
+// to the password-change flow (still on admin/admin).
+func mustChangePassword(user *model.User) bool {
+	return (&service.UserService{}).MustChangePassword(user)
+}
+
+// passwordChangeRouteAllowed lists the only routes a restricted
+// (admin/admin) session may use: the settings page itself, loading
+// the settings it renders, and submitting the credential change.
+// Suffix matching keeps this correct under any base_path; the match
+// is exact after trimming a trailing slash, subpaths do not pass.
+func passwordChangeRouteAllowed(method, requestPath string) bool {
+	path := strings.TrimRight(requestPath, "/")
+	switch {
+	case method == http.MethodGet && strings.HasSuffix(path, "/panel/settings"):
+		return true
+	case method == http.MethodPost && strings.HasSuffix(path, "/panel/setting/all"):
+		return true
+	case method == http.MethodPost && strings.HasSuffix(path, "/panel/setting/updateUser"):
+		return true
+	}
+	return false
+}
+
+// restrictedPasswordResponse answers a restricted session's
+// non-allowed request with a machine-readable 403.
+func restrictedPasswordResponse(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+		"success": false,
+		"msg":     mustChangePasswordMessage,
+		"obj":     gin.H{"mustChangePassword": true},
+	})
+}
 
 // checkLogin is a middleware that verifies user authentication and handles unauthorized access.
 func (a *BaseController) checkLogin(c *gin.Context) {
@@ -24,9 +63,26 @@ func (a *BaseController) checkLogin(c *gin.Context) {
 			c.Redirect(http.StatusTemporaryRedirect, c.GetString("base_path"))
 		}
 		c.Abort()
-	} else {
-		c.Next()
+		return
 	}
+	// Default-credential restriction: an admin/admin session may
+	// only reach the settings page and the password-change
+	// endpoints until the password is changed. Page GETs redirect
+	// to settings; everything else gets a 403 JSON. Changing the
+	// password lifts the restriction immediately (the hash no
+	// longer matches), so the operator is never locked out.
+	if mustChangePassword(session.GetLoginUser(c)) &&
+		!passwordChangeRouteAllowed(c.Request.Method, c.Request.URL.Path) {
+		if c.Request.Method == http.MethodGet && !isAjax(c) {
+			basePath := strings.TrimRight(c.GetString("base_path"), "/")
+			c.Redirect(http.StatusTemporaryRedirect, basePath+"/panel/settings")
+			c.Abort()
+			return
+		}
+		restrictedPasswordResponse(c)
+		return
+	}
+	c.Next()
 }
 
 // I18nWeb retrieves an internationalized message for the web interface based on the current locale.

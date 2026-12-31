@@ -7,6 +7,7 @@ class AllSetting {
         this.webCertFile = "";
         this.webKeyFile = "";
         this.webSecureCookie = false;
+        this.mustChangePassword = false;
         this.webHSTSMaxAge = 31536000;
         this.wsTrustedOrigins = "";
         this.geoMaxFileSizeMB = 100;

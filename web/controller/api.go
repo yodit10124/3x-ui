@@ -30,6 +30,12 @@ func (a *APIController) checkAPIAuth(c *gin.Context) {
 		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}
+	// No /panel/api route is part of the password-change flow, so a
+	// restricted admin/admin session gets nothing here.
+	if mustChangePassword(session.GetLoginUser(c)) {
+		restrictedPasswordResponse(c)
+		return
+	}
 	c.Next()
 }
 

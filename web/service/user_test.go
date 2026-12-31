@@ -355,3 +355,40 @@ func TestUpdateUserTwoFactorSetterFailureReported(t *testing.T) {
 		t.Fatal("password was not changed")
 	}
 }
+
+// MustChangePassword: only the admin account still on the default
+// "admin" password is restricted. A random-password fresh install
+// and a non-admin account with password "admin" are not.
+func TestMustChangePassword(t *testing.T) {
+	adminHash, err := crypto.HashPasswordAsBcrypt("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHash, err := crypto.HashPasswordAsBcrypt("not-admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &UserService{}
+	cases := []struct {
+		name string
+		user *model.User
+		want bool
+	}{
+		{"admin/admin", &model.User{Username: "admin", Password: adminHash}, true},
+		{"admin with changed password", &model.User{Username: "admin", Password: otherHash}, false},
+		{"non-admin with password admin", &model.User{Username: "operator", Password: adminHash}, false},
+		{"nil user", nil, false},
+		{"empty hash", &model.User{Username: "admin"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := svc.MustChangePassword(tc.user); got != tc.want {
+				t.Fatalf("MustChangePassword = %v, want %v", got, tc.want)
+			}
+			// Second call exercises the hash cache.
+			if got := svc.MustChangePassword(tc.user); got != tc.want {
+				t.Fatalf("MustChangePassword (cached) = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

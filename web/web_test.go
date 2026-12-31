@@ -94,7 +94,7 @@ func setupSecureCookieEngine(t *testing.T, settings map[string]string) *gin.Engi
 
 	// Since the fix for direct binary starts, a fresh database gets a
 	// random admin password; set a known one for the login tests.
-	if err := (&service.UserService{}).UpdateFirstUser("admin", "admin"); err != nil {
+	if err := (&service.UserService{}).UpdateFirstUser("admin", "test-admin-pass"); err != nil {
 		t.Fatalf("UpdateFirstUser: %v", err)
 	}
 
@@ -170,7 +170,7 @@ func writeSelfSignedCert(t *testing.T) (certPath, keyPath string) {
 // session cookies from the response.
 func loginAsAdmin(t *testing.T, engine *gin.Engine) []*http.Cookie {
 	t.Helper()
-	body := strings.NewReader(`{"username":"admin","password":"admin"}`)
+	body := strings.NewReader(`{"username":"admin","password":"test-admin-pass"}`)
 	req := httptest.NewRequest(http.MethodPost, "/login", body)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
@@ -447,7 +447,7 @@ func TestPasswordChangeRevokesOtherSessions(t *testing.T) {
 	current := loginAsAdmin(t, engine)
 	other := loginAsAdmin(t, engine)
 
-	body := strings.NewReader(`{"oldUsername":"admin","oldPassword":"admin","newUsername":"admin","newPassword":"newpass123"}`)
+	body := strings.NewReader(`{"oldUsername":"admin","oldPassword":"test-admin-pass","newUsername":"admin","newPassword":"newpass123"}`)
 	req := httptest.NewRequest(http.MethodPost, "/panel/setting/updateUser", body)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
@@ -623,7 +623,7 @@ func TestReloginWithOldCookieDropsUserObject(t *testing.T) {
 	oldCookies := forgeOldFormatCookie(t, cookies)
 
 	// Re-login carrying the old-format cookie, the way a browser does.
-	body := strings.NewReader(`{"username":"admin","password":"admin"}`)
+	body := strings.NewReader(`{"username":"admin","password":"test-admin-pass"}`)
 	req := httptest.NewRequest(http.MethodPost, "/login", body)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
@@ -678,7 +678,7 @@ func TestSensitiveResponsesAreNoStore(t *testing.T) {
 	engine := setupSecureCookieEngine(t, nil)
 
 	// Login response.
-	body := strings.NewReader(`{"username":"admin","password":"admin"}`)
+	body := strings.NewReader(`{"username":"admin","password":"test-admin-pass"}`)
 	req := httptest.NewRequest(http.MethodPost, "/login", body)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
@@ -960,7 +960,7 @@ func startPanelBehindProxy(t *testing.T, settings map[string]string, preservedHo
 // does: JSON body, X-Requested-With header, and the external Origin.
 func loginThroughProxy(t *testing.T, proxyURL, externalOrigin string) []*http.Cookie {
 	t.Helper()
-	body := strings.NewReader(`{"username":"admin","password":"admin"}`)
+	body := strings.NewReader(`{"username":"admin","password":"test-admin-pass"}`)
 	req, err := http.NewRequest(http.MethodPost, proxyURL+"/login", body)
 	if err != nil {
 		t.Fatalf("login request: %v", err)
@@ -989,7 +989,7 @@ func loginThroughProxy(t *testing.T, proxyURL, externalOrigin string) []*http.Co
 // must not pass this test).
 func loginThroughProxyExpectCSRFRefusal(t *testing.T, proxyURL, externalOrigin string) {
 	t.Helper()
-	body := strings.NewReader(`{"username":"admin","password":"admin"}`)
+	body := strings.NewReader(`{"username":"admin","password":"test-admin-pass"}`)
 	req, err := http.NewRequest(http.MethodPost, proxyURL+"/login", body)
 	if err != nil {
 		t.Fatalf("login request: %v", err)

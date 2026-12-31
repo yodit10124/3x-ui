@@ -22,6 +22,35 @@ type UserService struct {
 	settingService SettingService
 }
 
+// defaultAdminPasswordChecks caches, per stored password hash,
+// whether that hash is the well-known default password "admin".
+// Middleware checks this on every request for the admin account;
+// without the cache each check would pay a full bcrypt comparison.
+// A password change always produces a new hash (new salt), so a
+// stale entry can never keep a changed password restricted.
+var defaultAdminPasswordChecks sync.Map // map[string]bool
+
+// MustChangePassword reports whether user is still on the default
+// admin/admin credentials (an old database upgraded without the
+// password ever being changed; fresh installs get a random
+// password and never match). Only the admin username is affected:
+// a differently-named account whose password happens to be "admin"
+// chose it deliberately. While true, the panel restricts the
+// session to the settings page and the password-change endpoints
+// (see controller.checkLogin) instead of merely logging a warning.
+func (s *UserService) MustChangePassword(user *model.User) bool {
+	if user == nil || user.Username != "admin" || user.Password == "" {
+		return false
+	}
+	if cached, ok := defaultAdminPasswordChecks.Load(user.Password); ok {
+		result, _ := cached.(bool)
+		return result
+	}
+	result := crypto.CheckPasswordHash(user.Password, "admin")
+	defaultAdminPasswordChecks.Store(user.Password, result)
+	return result
+}
+
 // GetFirstUser retrieves the first user from the database.
 // This is typically used for initial setup or when there's only one admin user.
 func (s *UserService) GetFirstUser() (*model.User, error) {

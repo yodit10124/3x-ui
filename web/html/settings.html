@@ -8,6 +8,15 @@
     <a-layout-content>
       <a-spin :spinning="loadingStates.spinning" :delay="500" tip='{{ i18n "loading"}}' size="large">
         <transition name="list" appear>
+          <a-alert type="error" v-if="allSetting.mustChangePassword" :style="{ marginBottom: '10px' }"
+            message="Security action required" show-icon>
+            <template slot="description">
+              <b>The panel is still using the default admin/admin credentials. Change the administrator
+                username or password below to unlock the rest of the panel.</b>
+            </template>
+          </a-alert>
+        </transition>
+        <transition name="list" appear>
           <a-alert type="error" v-if="confAlerts.length>0 && loadingStates.fetched" :style="{ marginBottom: '10px' }"
             message='{{ i18n "secAlertTitle" }}' color="red" show-icon closable>
             <template slot="description">
