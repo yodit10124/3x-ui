@@ -1045,6 +1045,61 @@ class Mux extends CommonClass {
     }
 }
 
+// migrateFreedomNoisesToFinalmask converts the deprecated freedom
+// settings.noises (removed by Xray in favour of finalmask) into a
+// streamSettings.finalmask.udp noise mask, on editor load only:
+// a template saved without opening the outbound editor keeps the
+// legacy field untouched (Xray still accepts it with a warning).
+// Mapping per Xray's finalmask docs: legacy {type:"rand",
+// packet:"10-20"} becomes {type:"array", rand:"10-20"} (rand and
+// packet are mutually exclusive); str/hex/base64 keep type+packet;
+// delay carries over. applyTo (ip/ipv4/ipv6) has no finalmask
+// equivalent and is dropped — the mask then applies to all of the
+// outbound's UDP traffic. An existing noise mask gains the
+// converted items instead of being overwritten.
+function migrateFreedomNoisesToFinalmask(json) {
+    if (!json || (json.protocol !== Protocols.Freedom && json.protocol !== 'direct')) {
+        return json;
+    }
+    const legacyNoises = json.settings && json.settings.noises;
+    if (!Array.isArray(legacyNoises) || legacyNoises.length === 0) {
+        return json;
+    }
+    const streamSettings = json.streamSettings && typeof json.streamSettings === 'object'
+        ? { ...json.streamSettings } : {};
+    const oldFinalmask = streamSettings.finalmask && typeof streamSettings.finalmask === 'object'
+        ? streamSettings.finalmask : {};
+    const udpMasks = Array.isArray(oldFinalmask.udp)
+        ? oldFinalmask.udp.map(mask => ({ ...mask })) : [];
+    let noiseIndex = udpMasks.findIndex(mask => mask && mask.type === 'noise');
+    if (noiseIndex < 0) {
+        noiseIndex = udpMasks.length;
+        udpMasks.push({ type: 'noise', settings: { reset: 0, noise: [] } });
+    }
+    const existing = udpMasks[noiseIndex];
+    const existingSettings = existing.settings || {};
+    const noiseItems = Array.isArray(existingSettings.noise) ? [...existingSettings.noise] : [];
+    for (const legacy of legacyNoises) {
+        if (!legacy) continue;
+        if (legacy.type === 'rand') {
+            noiseItems.push({ type: 'array', rand: legacy.packet, delay: legacy.delay });
+        } else if (['str', 'hex', 'base64'].includes(legacy.type)) {
+            noiseItems.push({ type: legacy.type, packet: legacy.packet, delay: legacy.delay });
+        }
+    }
+    udpMasks[noiseIndex] = {
+        ...existing,
+        settings: { ...existingSettings, reset: existingSettings.reset ?? 0, noise: noiseItems },
+    };
+    const migratedSettings = { ...(json.settings || {}) };
+    delete migratedSettings.noises;
+    return {
+        ...json,
+        settings: migratedSettings,
+        streamSettings: { ...streamSettings, finalmask: { ...oldFinalmask, udp: udpMasks } },
+    };
+}
+
 class Outbound extends CommonClass {
     constructor(
         tag = '',
@@ -1159,6 +1214,7 @@ class Outbound extends CommonClass {
             }
             json = { ...json, protocol: Protocols.Freedom, settings: { firewall: [rule] } };
         }
+        json = migrateFreedomNoisesToFinalmask(json);
         return new Outbound(
             json.tag,
             json.protocol,
@@ -1174,8 +1230,20 @@ class Outbound extends CommonClass {
         if (this.canEnableStream()) {
             stream = this.stream.toJson();
         } else {
-            if (this.stream?.sockopt)
-                stream = { sockopt: this.stream.sockopt.toJson() };
+            // Non-stream protocols (freedom, dns, wireguard, ...)
+            // still carry sockopt and finalmask (the migrated
+            // freedom noise lives there); emit exactly those two,
+            // not the full stream shape with network/security.
+            const nonStream = {};
+            if (this.stream?.sockopt) {
+                nonStream.sockopt = this.stream.sockopt.toJson();
+            }
+            if (this.stream?.hasFinalMask) {
+                nonStream.finalmask = this.stream.finalmask.toJson();
+            }
+            if (Object.keys(nonStream).length > 0) {
+                stream = nonStream;
+            }
         }
         let settingsOut = this.settings instanceof CommonClass ? this.settings.toJson() : this.settings;
         return {
@@ -1468,25 +1536,15 @@ Outbound.FreedomSettings = class extends CommonClass {
         domainStrategy = '',
         redirect = '',
         fragment = {},
-        noises = [],
         finalRules = [],
     ) {
         super();
         this.domainStrategy = domainStrategy;
         this.redirect = redirect;
         this.fragment = fragment || {};
-        this.noises = Array.isArray(noises) ? noises : [];
         this.finalRules = Array.isArray(finalRules)
             ? finalRules.map(rule => rule instanceof Outbound.FreedomSettings.FinalRule ? rule : Outbound.FreedomSettings.FinalRule.fromJson(rule))
             : [];
-    }
-
-    addNoise() {
-        this.noises.push(new Outbound.FreedomSettings.Noise());
-    }
-
-    delNoise(index) {
-        this.noises.splice(index, 1);
     }
 
     addFinalRule(action = 'block') {
@@ -1512,7 +1570,6 @@ Outbound.FreedomSettings = class extends CommonClass {
             json.domainStrategy,
             json.redirect,
             json.fragment ? Outbound.FreedomSettings.Fragment.fromJson(json.fragment) : {},
-            json.noises ? json.noises.map(noise => Outbound.FreedomSettings.Noise.fromJson(noise)) : [],
             finalRules,
         );
     }
@@ -1522,7 +1579,6 @@ Outbound.FreedomSettings = class extends CommonClass {
             domainStrategy: ObjectUtil.isEmpty(this.domainStrategy) ? undefined : this.domainStrategy,
             redirect: ObjectUtil.isEmpty(this.redirect) ? undefined : this.redirect,
             fragment: Object.keys(this.fragment).length === 0 ? undefined : this.fragment,
-            noises: this.noises.length === 0 ? undefined : Outbound.FreedomSettings.Noise.toJsonArray(this.noises),
             firewall: this.finalRules.length === 0 ? undefined : Outbound.FreedomSettings.FinalRule.toJsonArray(this.finalRules),
         };
     }

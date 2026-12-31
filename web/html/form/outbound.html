@@ -114,46 +114,6 @@
           </a-form-item>
         </template>
 
-        <!-- Switch for Noises -->
-        <a-form-item label="Noises">
-          <a-switch :checked="outbound.settings.noises.length > 0"
-            @change="checked => outbound.settings.noises = checked ? [new Outbound.FreedomSettings.Noise()] : []">
-          </a-switch>
-        </a-form-item>
-
-        <!-- Add Noise Button -->
-        <template v-if="outbound.settings.noises.length > 0">
-          <a-form-item label="Noises">
-            <a-button icon="plus" type="primary" size="small" @click="outbound.settings.addNoise()"></a-button>
-          </a-form-item>
-
-          <!-- Noise Configurations -->
-          <a-form v-for="(noise, index) in outbound.settings.noises" :key="index" :colon="false"
-            :label-col="{ md: {span:8} }" :wrapper-col="{ md: {span:14} }">
-            <a-divider :style="{ margin: '0' }">
-              Noise [[ index + 1 ]]
-              <a-icon v-if="outbound.settings.noises.length > 1" type="delete"
-                @click="() => outbound.settings.delNoise(index)"
-                :style="{ color: 'rgb(255, 77, 79)', cursor: 'pointer' }"></a-icon>
-            </a-divider>
-            <a-form-item label="Type">
-              <a-select v-model="noise.type" :dropdown-class-name="themeSwitcher.currentTheme">
-                <a-select-option v-for="s in ['rand','base64','str', 'hex']" :value="s">[[ s ]]</a-select-option>
-              </a-select>
-            </a-form-item>
-            <a-form-item label="Packet">
-              <a-input v-model.trim="noise.packet"></a-input>
-            </a-form-item>
-            <a-form-item label="Delay">
-              <a-input v-model.trim="noise.delay"></a-input>
-            </a-form-item>
-            <a-form-item label="Apply To">
-              <a-select v-model="noise.applyTo" :dropdown-class-name="themeSwitcher.currentTheme">
-                <a-select-option v-for="s in ['ip','ipv4','ipv6']" :value="s">[[ s ]]</a-select-option>
-              </a-select>
-            </a-form-item>
-          </a-form>
-        </template>
       </template>
 
       <!-- blackhole settings -->
@@ -617,13 +577,13 @@
       </template>
 
       <!-- finalmask settings -->
-      <template v-if="outbound.canEnableStream()">
+      <template v-if="outbound.canEnableStream() || outbound.protocol === Protocols.Freedom">
         <!-- TCP Masks – for raw/tcp/httpupgrade/ws/grpc/xhttp -->
         <a-form-item label="TCP Masks"
-          v-if="['raw', 'tcp', 'httpupgrade', 'ws', 'grpc', 'xhttp'].includes(outbound.stream.network)">
+          v-if="outbound.canEnableStream() && ['raw', 'tcp', 'httpupgrade', 'ws', 'grpc', 'xhttp'].includes(outbound.stream.network)">
           <a-button icon="plus" type="primary" size="small" @click="outbound.stream.addTcpMask('fragment')"></a-button>
         </a-form-item>
-        <template v-if="outbound.stream.finalmask.tcp && outbound.stream.finalmask.tcp.length > 0">
+        <template v-if="outbound.canEnableStream() && outbound.stream.finalmask.tcp && outbound.stream.finalmask.tcp.length > 0">
           <a-form v-for="(mask, index) in outbound.stream.finalmask.tcp" :key="index" :colon="false"
             :label-col="{ md: {span:8} }" :wrapper-col="{ md: {span:14} }">
             <a-divider :style="{ margin: '0' }">
@@ -765,9 +725,9 @@
         </template>
 
         <a-form-item label="UDP Masks"
-          v-if="outbound.stream.network === 'kcp' || outbound.protocol === Protocols.Hysteria">
+          v-if="outbound.stream.network === 'kcp' || outbound.protocol === Protocols.Hysteria || outbound.protocol === Protocols.Freedom">
           <a-button icon="plus" type="primary" size="small"
-            @click="outbound.stream.addUdpMask(outbound.protocol === Protocols.Hysteria ? 'salamander' : 'mkcp-aes128gcm')"></a-button>
+            @click="outbound.stream.addUdpMask(outbound.protocol === Protocols.Hysteria ? 'salamander' : outbound.protocol === Protocols.Freedom ? 'noise' : 'mkcp-aes128gcm')"></a-button>
         </a-form-item>
         <template v-if="outbound.stream.finalmask.udp && outbound.stream.finalmask.udp.length > 0">
           <a-form v-for="(mask, index) in outbound.stream.finalmask.udp" :key="index" :colon="false"
