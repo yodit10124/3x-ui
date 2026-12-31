@@ -835,6 +835,10 @@
         app.$message.error('{{ i18n "pages.client.copySelectSourceFirst" }}');
         return;
       }
+      if (copyClientsModal.selectedEmails.length === 0) {
+        app.$message.warning('{{ i18n "pages.client.copyResultNone" }}');
+        return;
+      }
       copyClientsModal.confirmLoading = true;
       const payload = {
         sourceInboundId: copyClientsModal.sourceInboundId,
@@ -1376,16 +1380,14 @@
           cancelText: '{{ i18n "cancel" }}',
           onOk: () => {
             const baseInbound = dbInbound.toInbound();
-            dbInbound.up = 0;
-            dbInbound.down = 0;
             this.cloneInbound(baseInbound, dbInbound);
           },
         });
       },
       async cloneInbound(baseInbound, dbInbound) {
         const data = {
-          up: dbInbound.up,
-          down: dbInbound.down,
+          up: 0,
+          down: 0,
           total: dbInbound.total,
           remark: dbInbound.remark + " - Cloned",
           enable: dbInbound.enable,
@@ -1522,8 +1524,10 @@
           index: index,
           confirm: async (client, dbInboundId, clientId) => {
             clientModal.loading();
-            await this.updateClient(client, dbInboundId, clientId);
-            clientModal.close();
+            const success = await this.updateClient(client, dbInboundId, clientId);
+            if (success) {
+              clientModal.close();
+            }
           },
           isEdit: true
         });
@@ -1537,6 +1541,8 @@
           case Protocols.SHADOWSOCKS:
             return clients.findIndex(item => item && item.password === client.password && item.email === client
               .email);
+          case Protocols.HYSTERIA:
+            return clients.findIndex(item => item && item.auth === client.auth && item.email === client.email);
           default:
             return clients.findIndex(item => item && item.id === client.id && item.email === client.email);
         }
@@ -1553,7 +1559,7 @@
           id: dbInboundId,
           settings: '{"clients": [' + client.toString() + ']}',
         };
-        await this.submit(`/panel/api/inbounds/updateClient/${clientId}`, data, clientModal);
+        return this.submit(`/panel/api/inbounds/updateClient/${clientId}`, data, clientModal);
       },
       resetTraffic(dbInboundId) {
         dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
@@ -1694,9 +1700,9 @@
       },
       async submit(url, data, modal) {
         const msg = await HttpUtil.postWithModal(url, data, modal);
-        if (msg.success) {
-          await this.getDBInbounds();
-        }
+        if (!msg || !msg.success) return false;
+        await this.getDBInbounds();
+        return true;
       },
       getInboundClients(dbInbound) {
         if (!dbInbound) return null;

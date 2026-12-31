@@ -414,7 +414,12 @@ func (s *InboundService) AddInbound(inbound *model.Inbound) (*model.Inbound, boo
 	if err == nil {
 		if len(inbound.ClientStats) == 0 {
 			for _, client := range clients {
-				s.AddClientStat(tx, inbound.Id, &client)
+				if client.Email == "" {
+					continue
+				}
+				if err = s.AddClientStat(tx, inbound.Id, &client); err != nil {
+					return inbound, false, err
+				}
 			}
 		}
 	} else {
@@ -730,7 +735,7 @@ func (s *InboundService) UpdateInbound(inbound *model.Inbound) (*model.Inbound, 
 	// failure; returning it directly left err nil and the defer
 	// committed the partial transaction.
 	err = tx.Save(oldInbound).Error
-	return inbound, needRestart, err
+	return oldInbound, needRestart, err
 }
 
 func (s *InboundService) buildRuntimeInboundForAPI(tx *gorm.DB, inbound *model.Inbound) (*model.Inbound, error) {
@@ -811,11 +816,13 @@ func (s *InboundService) updateClientTraffics(tx *gorm.DB, oldInbound *model.Inb
 	// email have no stats row to sync — skip them on both sides instead of
 	// risking a unique-constraint hit or accidental delete of an unrelated row.
 	oldEmails := make(map[string]struct{}, len(oldClients))
+	oldByEmail := make(map[string]model.Client, len(oldClients))
 	for i := range oldClients {
 		if oldClients[i].Email == "" {
 			continue
 		}
 		oldEmails[oldClients[i].Email] = struct{}{}
+		oldByEmail[oldClients[i].Email] = oldClients[i]
 	}
 	newEmails := make(map[string]struct{}, len(newClients))
 	for i := range newClients {
@@ -845,6 +852,24 @@ func (s *InboundService) updateClientTraffics(tx *gorm.DB, oldInbound *model.Inb
 			continue
 		}
 		if _, existed := oldEmails[email]; existed {
+			oldClient := oldByEmail[email]
+			changes := make(map[string]any)
+			if oldClient.TotalGB != newClients[i].TotalGB {
+				changes["total"] = newClients[i].TotalGB
+			}
+			if oldClient.ExpiryTime != newClients[i].ExpiryTime {
+				changes["expiry_time"] = newClients[i].ExpiryTime
+			}
+			if oldClient.Reset != newClients[i].Reset {
+				changes["reset"] = newClients[i].Reset
+			}
+			if len(changes) > 0 {
+				if err := tx.Model(xray.ClientTraffic{}).
+					Where("inbound_id = ? AND email = ?", oldInbound.Id, email).
+					Updates(changes).Error; err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if err := s.AddClientStat(tx, oldInbound.Id, &newClients[i]); err != nil {
@@ -966,7 +991,10 @@ func (s *InboundService) AddInboundClient(data *model.Inbound) (bool, error) {
 	s.xrayApi.Init(p.GetAPIPort())
 	for _, client := range clients {
 		if len(client.Email) > 0 {
-			s.AddClientStat(tx, data.Id, &client)
+			if err = s.AddClientStat(tx, data.Id, &client); err != nil {
+				s.xrayApi.Close()
+				return false, err
+			}
 			if client.Enable {
 				cipher := ""
 				if oldInbound.Protocol == "shadowsocks" {
@@ -1063,6 +1091,9 @@ func (s *InboundService) CopyInboundClients(targetInboundID int, sourceInboundID
 	}
 	if targetInboundID == sourceInboundID {
 		return result, false, common.NewError("source and target inbounds must be different")
+	}
+	if len(clientEmails) == 0 {
+		return result, false, common.NewError("no clients selected")
 	}
 
 	targetInbound, err := s.GetInbound(targetInboundID)
@@ -1263,8 +1294,8 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 	}
 	// L-10: the replacement client is clients[0] below; an empty
 	// list panicked instead of returning an error.
-	if len(clients) == 0 {
-		return false, common.NewError("no client provided")
+	if len(clients) != 1 {
+		return false, common.NewError("exactly one client must be provided")
 	}
 
 	// L-7: same email gate as the other three client write paths
@@ -1282,8 +1313,8 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 	}
 
 	interfaceClients, ok := settingsClients(settings)
-	if !ok || len(interfaceClients) == 0 {
-		return false, common.NewError("invalid inbound settings: clients is not a non-empty array")
+	if !ok || len(interfaceClients) != 1 {
+		return false, common.NewError("invalid inbound settings: expected exactly one client")
 	}
 
 	oldInbound, err := s.GetInbound(data.Id)
@@ -1396,7 +1427,9 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 				return false, err
 			}
 		} else {
-			s.AddClientStat(tx, data.Id, &clients[0])
+			if err = s.AddClientStat(tx, data.Id, &clients[0]); err != nil {
+				return false, err
+			}
 		}
 	} else {
 		err = s.DelClientStat(tx, oldEmail)
@@ -1458,7 +1491,8 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 		logger.Debug("Client old email not found")
 		needRestart = true
 	}
-	return needRestart, tx.Save(oldInbound).Error
+	err = tx.Save(oldInbound).Error
+	return needRestart, err
 }
 
 func (s *InboundService) AddTraffic(inboundTraffics []*xray.Traffic, clientTraffics []*xray.ClientTraffic) (bool, bool, error) {
@@ -2100,6 +2134,8 @@ func (s *InboundService) ToggleClientEnableByEmail(clientEmail string) (bool, bo
 				clientId = oldClient.Password
 			case "shadowsocks":
 				clientId = oldClient.Email
+			case "hysteria", "hysteria2":
+				clientId = oldClient.Auth
 			default:
 				clientId = oldClient.ID
 			}
@@ -2188,6 +2224,8 @@ func (s *InboundService) ResetClientIpLimitByEmail(clientEmail string, count int
 				clientId = oldClient.Password
 			case "shadowsocks":
 				clientId = oldClient.Email
+			case "hysteria", "hysteria2":
+				clientId = oldClient.Auth
 			default:
 				clientId = oldClient.ID
 			}
@@ -2254,6 +2292,8 @@ func (s *InboundService) ResetClientExpiryTimeByEmail(clientEmail string, expiry
 				clientId = oldClient.Password
 			case "shadowsocks":
 				clientId = oldClient.Email
+			case "hysteria", "hysteria2":
+				clientId = oldClient.Auth
 			default:
 				clientId = oldClient.ID
 			}
@@ -2323,6 +2363,8 @@ func (s *InboundService) ResetClientTrafficLimitByEmail(clientEmail string, tota
 				clientId = oldClient.Password
 			case "shadowsocks":
 				clientId = oldClient.Email
+			case "hysteria", "hysteria2":
+				clientId = oldClient.Auth
 			default:
 				clientId = oldClient.ID
 			}
