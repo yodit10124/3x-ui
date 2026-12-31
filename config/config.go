@@ -18,6 +18,19 @@ var version string
 //go:embed name
 var name string
 
+//go:embed update_sha256
+var updateScriptSHA256 string
+
+// GetUpdateScriptSHA256 returns the SHA256 of update.sh as shipped in
+// this release, embedded at build time from the repository file
+// config/update_sha256. A test guards that it always matches the
+// update.sh in the tree, so any update.sh change must refresh it.
+// The panel verifies the downloaded updater against this digest (or an
+// operator-supplied XUI_UPDATE_SHA256 override) before executing it.
+func GetUpdateScriptSHA256() string {
+	return strings.TrimSpace(updateScriptSHA256)
+}
+
 // LogLevel represents the logging level for the application.
 type LogLevel string
 

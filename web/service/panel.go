@@ -226,13 +226,30 @@ func downloadVerifiedUpdateScript() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	expectedHex := strings.TrimSpace(os.Getenv("XUI_UPDATE_SHA256"))
-	if expectedHex == "" {
-		return "", fmt.Errorf("panel update refused: XUI_UPDATE_SHA256 is not set; set it to the SHA256 of update.sh at the installed release tag (%s) before updating (compute it with: curl -fsSL %s | sha256sum)", updateScriptURL, updateScriptURL)
+	// Trust anchors, either of which may verify the script:
+	//  1. the digest embedded in this binary at build time for the
+	//     update.sh shipped with this release (primary; cannot go
+	//     stale when the binary is upgraded by other paths), and
+	//  2. an operator-supplied XUI_UPDATE_SHA256 override (legacy
+	//     install-time pin; kept as an emergency alternative).
+	// A stale legacy pin therefore no longer blocks updates when the
+	// embedded digest matches, and a script matching neither anchor
+	// is refused. The digest is never learned from the download.
+	var anchors [][]byte
+	if embedded := config.GetUpdateScriptSHA256(); embedded != "" {
+		if digest, err := hex.DecodeString(embedded); err == nil && len(digest) == sha256.Size {
+			anchors = append(anchors, digest)
+		}
 	}
-	expected, err := hex.DecodeString(expectedHex)
-	if err != nil || len(expected) != sha256.Size {
-		return "", fmt.Errorf("panel update refused: XUI_UPDATE_SHA256 must be a 64-character hex SHA256 digest")
+	if override := strings.TrimSpace(os.Getenv("XUI_UPDATE_SHA256")); override != "" {
+		digest, err := hex.DecodeString(override)
+		if err != nil || len(digest) != sha256.Size {
+			return "", fmt.Errorf("panel update refused: XUI_UPDATE_SHA256 must be a 64-character hex SHA256 digest; unset it to use the release-embedded digest")
+		}
+		anchors = append(anchors, digest)
+	}
+	if len(anchors) == 0 {
+		return "", fmt.Errorf("panel update refused: no trusted SHA256 for update.sh at the installed release tag (%s); install a release build or set XUI_UPDATE_SHA256 to a verified digest", updateScriptURL)
 	}
 
 	client := &http.Client{Timeout: updateDownloadTimeout}
@@ -258,8 +275,15 @@ func downloadVerifiedUpdateScript() (string, error) {
 	}
 
 	sum := sha256.Sum256(body)
-	if subtle.ConstantTimeCompare(sum[:], expected) != 1 {
-		return "", fmt.Errorf("panel update refused: SHA256 mismatch for the downloaded updater script; the pinned hash does not match update.sh at the installed release tag (%s), re-run install.sh or recompute the hash for the installed version", updateScriptURL)
+	verified := false
+	for _, anchor := range anchors {
+		if subtle.ConstantTimeCompare(sum[:], anchor) == 1 {
+			verified = true
+			break
+		}
+	}
+	if !verified {
+		return "", fmt.Errorf("panel update refused: SHA256 mismatch for update.sh at the installed release tag (%s); the script was not executed. If a legacy XUI_UPDATE_SHA256 pin is set in the x-ui systemd drop-in (update-sha256.conf), remove it and restart x-ui; otherwise install a verified release build", updateScriptURL)
 	}
 
 	// os.CreateTemp creates the file with 0600 and a random, unpredictable
