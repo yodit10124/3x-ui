@@ -19,6 +19,17 @@ var nordHTTPClient = &http.Client{Timeout: 15 * time.Second}
 // maxResponseSize limits the maximum size of NordVPN API responses (10 MB).
 const maxResponseSize = 10 << 20
 
+func readNordResponse(body io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxResponseSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxResponseSize {
+		return nil, fmt.Errorf("NordVPN response exceeds the %d-byte limit", maxResponseSize)
+	}
+	return data, nil
+}
+
 func (s *NordService) GetCountries() (string, error) {
 	resp, err := nordHTTPClient.Get("https://api.nordvpn.com/v1/countries")
 	if err != nil {
@@ -28,7 +39,7 @@ func (s *NordService) GetCountries() (string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", common.NewErrorf("NordVPN API error: %s", resp.Status)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
+	body, err := readNordResponse(resp.Body)
 	if err != nil {
 		return "", err
 	}
@@ -36,6 +47,9 @@ func (s *NordService) GetCountries() (string, error) {
 }
 
 func (s *NordService) GetServers(countryId string) (string, error) {
+	if countryId == "" {
+		return "", common.NewError("country ID cannot be empty")
+	}
 	// Validate countryId is numeric to prevent URL injection
 	for _, c := range countryId {
 		if c < '0' || c > '9' {
@@ -48,21 +62,24 @@ func (s *NordService) GetServers(countryId string) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
+	if resp.StatusCode != http.StatusOK {
+		return "", common.NewErrorf("NordVPN API error: %s", resp.Status)
+	}
+	body, err := readNordResponse(resp.Body)
 	if err != nil {
 		return "", err
 	}
 	var data map[string]any
 	if err := json.Unmarshal(body, &data); err != nil {
-		return string(body), nil
+		return "", fmt.Errorf("invalid NordVPN server response: %w", err)
 	}
 
 	servers, ok := data["servers"].([]any)
 	if !ok {
-		return string(body), nil
+		return "", common.NewError("NordVPN response is missing a valid servers array")
 	}
 
-	var filtered []any
+	filtered := make([]any, 0, len(servers))
 	for _, s := range servers {
 		if server, ok := s.(map[string]any); ok {
 			// L-18: load is a percentage; keep low-load servers.
@@ -114,7 +131,7 @@ func (s *NordService) GetCredentials(token string) (string, error) {
 		return "", common.NewErrorf("NordVPN API error: %s", resp.Status)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
+	body, err := readNordResponse(resp.Body)
 	if err != nil {
 		return "", err
 	}

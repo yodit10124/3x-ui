@@ -173,7 +173,11 @@ func (s *SettingService) GetAllSetting() (*entity.AllSetting, error) {
 		case string:
 			fieldV.SetString(value)
 		case bool:
-			fieldV.SetBool(value == "true")
+			b, err := strconv.ParseBool(value)
+			if err != nil {
+				return fmt.Errorf("invalid boolean setting %q: %w", key, err)
+			}
+			fieldV.SetBool(b)
 		default:
 			return common.NewErrorf("unknown field %v type %v", key, t)
 		}
