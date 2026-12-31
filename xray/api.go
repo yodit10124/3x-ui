@@ -265,7 +265,7 @@ func (x *XrayAPI) AddUser(Protocol string, inboundTag string, user map[string]an
 			Auth: auth,
 		})
 	default:
-		return nil
+		return fmt.Errorf("unsupported protocol %q for adding a user via API", Protocol)
 	}
 
 	client := *x.HandlerServiceClient

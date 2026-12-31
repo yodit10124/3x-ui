@@ -158,7 +158,10 @@ type process struct {
 	// errMu guards exitErr: the Wait goroutine writes it when the
 	// process exits while GetErr/GetResult (and the readiness
 	// check) read it from other goroutines.
-	errMu     sync.RWMutex
+	errMu sync.RWMutex
+	// startMu serializes Start so two concurrent callers cannot both
+	// pass the IsRunning check and launch competing processes.
+	startMu   sync.Mutex
 	startTime time.Time
 }
 
@@ -323,6 +326,8 @@ func (p *process) refreshVersion() {
 
 // Start launches the Xray process with the current configuration.
 func (p *process) Start() (err error) {
+	p.startMu.Lock()
+	defer p.startMu.Unlock()
 	if p.IsRunning() {
 		return errors.New("xray is already running")
 	}

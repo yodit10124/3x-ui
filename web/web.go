@@ -212,6 +212,18 @@ func bodyLimitMiddleware(basePath string, limit int64) gin.HandlerFunc {
 		if c.Request.Body != nil && c.Request.URL.Path != importDBPath {
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 		}
+		// Bound slow-drip bodies (Slowloris): the size cap alone lets a
+		// client hold a connection indefinitely trickling bytes.
+		// WebSocket upgrades carry no body and set their own ping/pong
+		// deadlines, so they are exempt; the large DB import gets a
+		// proportionally longer window.
+		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+			deadline := 60 * time.Second
+			if c.Request.URL.Path == importDBPath {
+				deadline = 10 * time.Minute
+			}
+			_ = http.NewResponseController(c.Writer).SetReadDeadline(time.Now().Add(deadline))
+		}
 		c.Next()
 	}
 }

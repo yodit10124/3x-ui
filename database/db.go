@@ -14,7 +14,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/mhsanaei/3x-ui/v2/config"
@@ -98,43 +97,38 @@ func initUser() error {
 }
 
 // runSeeders migrates user passwords to bcrypt and records seeder execution to prevent re-running.
+// The migration and its history record commit in one transaction: a
+// failure partway must not leave some passwords hashed with no record
+// (a retry would hash the hashes and lock the admin out).
 func runSeeders(isUsersEmpty bool) error {
-	empty, err := isTableEmpty("history_of_seeders")
-	if err != nil {
-		log.Printf("Error checking if users table is empty: %v", err)
-		return err
-	}
-
-	if empty && isUsersEmpty {
-		hashSeeder := &model.HistoryOfSeeders{
-			SeederName: "UserPasswordHash",
+	return db.Transaction(func(tx *gorm.DB) error {
+		var count int64
+		if err := tx.Model(&model.HistoryOfSeeders{}).
+			Where("seeder_name = ?", "UserPasswordHash").
+			Count(&count).Error; err != nil {
+			return err
 		}
-		return db.Create(hashSeeder).Error
-	} else {
-		var seedersHistory []string
-		db.Model(&model.HistoryOfSeeders{}).Pluck("seeder_name", &seedersHistory)
-
-		if !slices.Contains(seedersHistory, "UserPasswordHash") && !isUsersEmpty {
+		if count > 0 {
+			return nil
+		}
+		if !isUsersEmpty {
 			var users []model.User
-			db.Find(&users)
-
+			if err := tx.Find(&users).Error; err != nil {
+				return err
+			}
 			for _, user := range users {
 				hashedPassword, err := crypto.HashPasswordAsBcrypt(user.Password)
 				if err != nil {
 					log.Printf("Error hashing password for user '%s': %v", user.Username, err)
 					return err
 				}
-				db.Model(&user).Update("password", hashedPassword)
+				if err := tx.Model(&user).Update("password", hashedPassword).Error; err != nil {
+					return err
+				}
 			}
-
-			hashSeeder := &model.HistoryOfSeeders{
-				SeederName: "UserPasswordHash",
-			}
-			return db.Create(hashSeeder).Error
 		}
-	}
-
-	return nil
+		return tx.Create(&model.HistoryOfSeeders{SeederName: "UserPasswordHash"}).Error
+	})
 }
 
 // isTableEmpty returns true if the named table contains zero rows.
@@ -223,7 +217,9 @@ func CloseDB() error {
 		if err != nil {
 			return err
 		}
-		return sqlDB.Close()
+		err = sqlDB.Close()
+		db = nil
+		return err
 	}
 	return nil
 }

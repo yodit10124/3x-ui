@@ -76,7 +76,12 @@ const (
 )
 
 type loginAttempt struct {
-	failures    int
+	failures int
+	// inFlight counts attempts currently being verified. Reserving a
+	// slot before the (slow) password check closes the concurrency
+	// bypass where a parallel batch all passed the lock check before
+	// any failure was recorded.
+	inFlight    int
 	lockedUntil time.Time
 	// lastSeen is the last failed attempt from this IP; failure counts
 	// older than loginLockDuration are discarded so stale entries do not
@@ -156,6 +161,41 @@ func recordLoginFailure(ip string) {
 	}
 }
 
+// beginLoginAttempt reserves a verification slot for ip. It returns
+// false when the IP is locked out or failures+in-flight already reach
+// the limit, so concurrent attempts cannot exceed the throttle.
+func beginLoginAttempt(ip string) bool {
+	loginAttemptsMu.Lock()
+	defer loginAttemptsMu.Unlock()
+	now := time.Now()
+	cleanupLoginAttempts(now)
+	a, ok := loginAttempts[ip]
+	if !ok {
+		a = &loginAttempt{}
+		loginAttempts[ip] = a
+	}
+	if now.Before(a.lockedUntil) {
+		return false
+	}
+	if !a.lastSeen.IsZero() && now.Sub(a.lastSeen) >= loginLockDuration {
+		a.failures = 0
+		a.lockedUntil = time.Time{}
+	}
+	if a.failures+a.inFlight >= maxLoginFailures {
+		return false
+	}
+	a.inFlight++
+	return true
+}
+
+func endLoginAttempt(ip string) {
+	loginAttemptsMu.Lock()
+	defer loginAttemptsMu.Unlock()
+	if a, ok := loginAttempts[ip]; ok && a.inFlight > 0 {
+		a.inFlight--
+	}
+}
+
 func resetLoginFailures(ip string) {
 	loginAttemptsMu.Lock()
 	defer loginAttemptsMu.Unlock()
@@ -205,11 +245,14 @@ func (a *IndexController) login(c *gin.Context) {
 		return
 	}
 
-	// H2: reject logins from a locked-out IP before checking credentials.
-	if isLoginLocked(getRemoteIp(c)) {
+	// H2: reject logins from a locked-out IP before checking
+	// credentials, reserving the slot so parallel attempts count
+	// against the limit while verification is in flight.
+	if !beginLoginAttempt(getRemoteIp(c)) {
 		pureJsonMsg(c, http.StatusTooManyRequests, false, "Too many failed login attempts. Please try again later.")
 		return
 	}
+	defer endLoginAttempt(getRemoteIp(c))
 
 	user, err := a.userService.CheckUser(form.Username, form.Password, form.TwoFactorCode)
 	safeUser := sanitizeLogUsername(form.Username)
