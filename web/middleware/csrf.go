@@ -50,8 +50,7 @@ func SecurityHeadersMiddleware(hstsMaxAge int, https bool) gin.HandlerFunc {
 //
 // Scope: every state-changing request under /panel/ (POST/PUT/DELETE/PATCH),
 // which covers /panel/api/*, /panel/setting/* (update, updateUser,
-// restartPanel, all, ...) and /panel/xray/* (update, warp/:action,
-// nord/*, testOutbound, resetOutboundsTraffic, ...). GET requests are
+// restartPanel, all, ...) and /panel/xray/* (update, testOutbound, resetOutboundsTraffic, ...). GET requests are
 // read-only.
 // The sensitive GET /panel/api/server/getDb was changed to POST (see
 // web/controller/server.go). Two routes outside /panel/ are covered

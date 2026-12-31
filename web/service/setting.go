@@ -75,8 +75,6 @@ var defaultValueMap = map[string]string{
 	"twoFactorEnable":             "false",
 	"twoFactorToken":              "",
 	"datepicker":                  "gregorian",
-	"warp":                        "",
-	"nord":                        "",
 	"externalTrafficInformEnable": "false",
 	"externalTrafficInformURI":    "",
 	"restartXrayOnClientDisable":  "true",
@@ -476,7 +474,7 @@ func (s *SettingService) RotateSecret() error {
 //   - remove the Geo download bound (geoMaxFileSizeMB set absurdly
 //     high) — clamped to the ceiling, never raised above it.
 //
-// WARP/Nord credentials and the panel listen settings (webListen /
+// The panel listen settings (webListen /
 // webPort / webCertFile / webKeyFile) are deliberately left alone:
 // clearing them would change where the restored panel listens on
 // next restart and could lock the operator out of their own restore.
@@ -553,22 +551,6 @@ func (s *SettingService) GetPageSize() (int, error) {
 
 func (s *SettingService) GetDatepicker() (string, error) {
 	return s.getString("datepicker")
-}
-
-func (s *SettingService) GetWarp() (string, error) {
-	return s.getString("warp")
-}
-
-func (s *SettingService) SetWarp(data string) error {
-	return s.setString("warp", data)
-}
-
-func (s *SettingService) GetNord() (string, error) {
-	return s.getString("nord")
-}
-
-func (s *SettingService) SetNord(data string) error {
-	return s.setString("nord", data)
 }
 
 func (s *SettingService) GetExternalTrafficInformEnable() (bool, error) {

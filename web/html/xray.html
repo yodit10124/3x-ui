@@ -132,8 +132,6 @@
 {{template "modals/dnsModal" .}}
 {{template "modals/dnsPresetsModal" .}}
 {{template "modals/fakednsModal" .}}
-{{template "modals/warpModal" .}}
-{{template "modals/nordModal" .}}
 <script>
   // Modernised rules layout — 6 cells (#, source, network, destination,
   // inbound, target). Each criterion renders as a single self-labelled
@@ -1216,12 +1214,6 @@
         rules.splice(index, 1);
         this.routingRuleSettings = JSON.stringify(rules);
       },
-      showWarp() {
-        warpModal.show();
-      },
-      showNord() {
-        nordModal.show();
-      },
       async loadCustomGeoAliases() {
         try {
           const msg = await HttpUtil.get('/panel/api/custom-geo/aliases');
@@ -1651,44 +1643,6 @@
           this.syncRulesWithOutbound("IPv4", this.ipv4Settings);
         }
       },
-      warpDomains: {
-        get: function() {
-          return this.templateRuleGetter({
-            outboundTag: "warp",
-            property: "domain"
-          });
-        },
-        set: function(newValue) {
-          this.templateRuleSetter({
-            outboundTag: "warp",
-            property: "domain",
-            data: newValue
-          });
-        }
-      },
-      nordTag: {
-        get: function() {
-          return this.templateSettings ? (this.templateSettings.outbounds.find((o) => o.tag.startsWith(
-            "nord-")) || {
-              tag: "nord"
-            }).tag : "nord";
-        }
-      },
-      nordDomains: {
-        get: function() {
-          return this.templateRuleGetter({
-            outboundTag: this.nordTag,
-            property: "domain"
-          });
-        },
-        set: function(newValue) {
-          this.templateRuleSetter({
-            outboundTag: this.nordTag,
-            property: "domain",
-            data: newValue
-          });
-        }
-      },
       torrentSettings: {
         get: function() {
           return ArrayUtils.doAllItemsExist(this.settingsData.protocols.bittorrent, this.blockedProtocols);
@@ -1700,18 +1654,6 @@
             this.blockedProtocols = this.blockedProtocols.filter(data => !this.settingsData.protocols.bittorrent
               .includes(data));
           }
-        },
-      },
-      WarpExist: {
-        get: function() {
-          return this.templateSettings ? this.templateSettings.outbounds.findIndex((o) => o.tag == "warp") >= 0 :
-            false;
-        },
-      },
-      NordExist: {
-        get: function() {
-          return this.templateSettings ? this.templateSettings.outbounds.findIndex((o) => o.tag.startsWith(
-            "nord-")) >= 0 : false;
         },
       },
       enableDNS: {

@@ -257,47 +257,6 @@
                 </a-select>
             </template>
         </a-setting-list-item>
-        <a-row :xs="24" :sm="24" :lg="12">
-            <a-alert type="warning" :style="{ textAlign: 'center', marginTop: '20px' }">
-                <template slot="message">
-                    <a-icon type="exclamation-circle" theme="filled" :style="{ color: '#FFA031' }"></a-icon>
-                    {{ i18n "pages.xray.warpRoutingDesc" }}
-                </template>
-            </a-alert>
-        </a-row>
-        <a-setting-list-item paddings="small">
-            <template #title>{{ i18n "pages.xray.warpRouting" }}</template>
-            <template #control>
-                <template v-if="WarpExist">
-                    <a-select mode="tags" :style="{ width: '100%' }" v-model="warpDomains"
-                        :dropdown-class-name="themeSwitcher.currentTheme">
-                        <a-select-option :value="p.value" :label="p.label" v-for="p in settingsData.ServicesOptions">
-                            <span>[[ p.label ]]</span>
-                        </a-select-option>
-                    </a-select>
-                </template>
-                <template v-else>
-                    <a-button type="primary" icon="cloud" @click="showWarp()">WARP</a-button>
-                </template>
-            </template>
-        </a-setting-list-item>
-        <a-setting-list-item paddings="small">
-            <template #title>{{ i18n "pages.xray.nordRouting" }}</template>
-            <template #control>
-                <template v-if="NordExist">
-                    <a-select mode="tags" :style="{ width: '100%' }" v-model="nordDomains"
-                        :dropdown-class-name="themeSwitcher.currentTheme">
-                        <a-select-option :value="p.value" :label="p.label" v-for="p in settingsData.ServicesOptions">
-                            <span>[[ p.label ]]</span>
-                        </a-select-option>
-                    </a-select>
-                </template>
-                <template v-else>
-                    <a-button type="primary" icon="api"
-                        @click="showNord()">{{ i18n "pages.xray.outbound.nordvpn" }}</a-button>
-                </template>
-            </template>
-        </a-setting-list-item>
     </a-collapse-panel>
     <a-collapse-panel key="6" header='{{ i18n "pages.settings.resetDefaultConfig"}}'>
         <a-space direction="horizontal" :style="{ padding: '0 20px' }">
