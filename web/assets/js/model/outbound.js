@@ -205,13 +205,13 @@ class TcpStreamSettings extends CommonClass {
     }
 
     static fromJson(json = {}) {
-        let header = json.header;
+        const header = json && json.header;
         if (!header) return new TcpStreamSettings();
         if (header.type == 'http' && header.request) {
             return new TcpStreamSettings(
                 header.type,
-                header.request.headers.Host.join(','),
-                header.request.path.join(','),
+                Array.isArray(header.request.headers?.Host) ? header.request.headers.Host.join(',') : (typeof header.request.headers?.Host === 'string' ? header.request.headers.Host : ''),
+                Array.isArray(header.request.path) ? header.request.path.join(',') : (typeof header.request.path === 'string' ? header.request.path : ''),
             );
         }
         return new TcpStreamSettings(header.type, '', '');
@@ -867,8 +867,11 @@ class QuicParams extends CommonClass {
 class FinalMaskStreamSettings extends CommonClass {
     constructor(tcp = [], udp = [], quicParams = undefined) {
         super();
-        this.tcp = Array.isArray(tcp) ? tcp.map(t => t instanceof TcpMask ? t : new TcpMask(t.type, t.settings)) : [];
-        this.udp = Array.isArray(udp) ? udp.map(u => new UdpMask(u.type, u.settings)) : [new UdpMask(udp.type, udp.settings)];
+        this.tcp = Array.isArray(tcp)
+            ? tcp.filter(t => t != null).map(t => t instanceof TcpMask ? t : new TcpMask(t.type, t.settings))
+            : [];
+        const udpMasks = Array.isArray(udp) ? udp : [udp];
+        this.udp = udpMasks.filter(u => u != null).map(u => new UdpMask(u.type, u.settings));
         this.quicParams = quicParams instanceof QuicParams ? quicParams : (quicParams ? QuicParams.fromJson(quicParams) : undefined);
     }
 
@@ -881,6 +884,7 @@ class FinalMaskStreamSettings extends CommonClass {
     }
 
     static fromJson(json = {}) {
+        json = json || {};
         return new FinalMaskStreamSettings(
             json.tcp || [],
             json.udp || [],
@@ -908,7 +912,7 @@ class FinalMaskStreamSettings extends CommonClass {
     // transport cannot use. The model keeps them, so switching back in
     // the same session restores them, and the editor stays visible so
     // stale masks can still be deleted explicitly.
-    toJsonForNetwork(network) {
+    toJsonForNetwork(network, protocol) {
         const result = {};
         if (['raw', 'tcp', 'httpupgrade', 'ws', 'grpc', 'xhttp'].includes(network)
             && this.tcp && this.tcp.length > 0) {
@@ -917,7 +921,7 @@ class FinalMaskStreamSettings extends CommonClass {
         if (['kcp', 'hysteria'].includes(network) && this.udp && this.udp.length > 0) {
             result.udp = this.udp.map(udp => udp.toJson());
         }
-        if (this.quicParams) {
+        if ((protocol === Protocols.Hysteria || network === 'xhttp') && this.quicParams) {
             result.quicParams = this.quicParams.toJson();
         }
         return Object.keys(result).length > 0 ? result : undefined;
@@ -1017,7 +1021,7 @@ class StreamSettings extends CommonClass {
         );
     }
 
-    toJson() {
+    toJson(protocol) {
         const network = this.network;
         return {
             network: network,
@@ -1031,7 +1035,7 @@ class StreamSettings extends CommonClass {
             httpupgradeSettings: network === 'httpupgrade' ? this.httpupgrade.toJson() : undefined,
             xhttpSettings: network === 'xhttp' ? this.xhttp.toJson() : undefined,
             hysteriaSettings: network === 'hysteria' ? this.hysteria.toJson() : undefined,
-            finalmask: this.hasFinalMask ? this.finalmask.toJsonForNetwork(network) : undefined,
+            finalmask: this.hasFinalMask ? this.finalmask.toJsonForNetwork(network, protocol) : undefined,
             sockopt: this.sockopt != undefined ? this.sockopt.toJson() : undefined,
         };
     }
@@ -1249,7 +1253,7 @@ class Outbound extends CommonClass {
     toJson() {
         var stream;
         if (this.canEnableStream()) {
-            stream = this.stream.toJson();
+            stream = this.stream.toJson(this.protocol);
         } else {
             // Non-stream protocols (freedom, dns, wireguard, ...)
             // still carry sockopt and finalmask (the migrated

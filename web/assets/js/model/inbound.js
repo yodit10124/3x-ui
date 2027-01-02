@@ -1286,8 +1286,11 @@ class QuicParams extends XrayCommonClass {
 class FinalMaskStreamSettings extends XrayCommonClass {
     constructor(tcp = [], udp = [], quicParams = undefined) {
         super();
-        this.tcp = Array.isArray(tcp) ? tcp.map(t => t instanceof TcpMask ? t : new TcpMask(t.type, t.settings)) : [];
-        this.udp = Array.isArray(udp) ? udp.map(u => new UdpMask(u.type, u.settings)) : [new UdpMask(udp.type, udp.settings)];
+        this.tcp = Array.isArray(tcp)
+            ? tcp.filter(t => t != null).map(t => t instanceof TcpMask ? t : new TcpMask(t.type, t.settings))
+            : [];
+        const udpMasks = Array.isArray(udp) ? udp : [udp];
+        this.udp = udpMasks.filter(u => u != null).map(u => new UdpMask(u.type, u.settings));
         this.quicParams = quicParams instanceof QuicParams ? quicParams : (quicParams ? QuicParams.fromJson(quicParams) : undefined);
     }
 
@@ -1300,6 +1303,7 @@ class FinalMaskStreamSettings extends XrayCommonClass {
     }
 
     static fromJson(json = {}) {
+        json = json || {};
         return new FinalMaskStreamSettings(
             json.tcp || [],
             json.udp || [],
@@ -1319,6 +1323,26 @@ class FinalMaskStreamSettings extends XrayCommonClass {
             result.quicParams = this.quicParams.toJson();
         }
         return result;
+    }
+
+    // Match stream_finalmask.html eligibility. Inbound Hysteria is a
+    // protocol, not necessarily the stream network. Filter only the
+    // serialized form; the editor model keeps configured masks so
+    // switching transport back restores them.
+    toJsonForNetwork(network, protocol) {
+        const result = {};
+        const isHysteria = protocol === Protocols.HYSTERIA;
+        if (['raw', 'tcp', 'httpupgrade', 'ws', 'grpc', 'xhttp'].includes(network)
+            && this.tcp && this.tcp.length > 0) {
+            result.tcp = this.tcp.map(t => t.toJson());
+        }
+        if ((isHysteria || network === 'kcp') && this.udp && this.udp.length > 0) {
+            result.udp = this.udp.map(u => u.toJson());
+        }
+        if ((isHysteria || network === 'xhttp') && this.quicParams) {
+            result.quicParams = this.quicParams.toJson();
+        }
+        return Object.keys(result).length > 0 ? result : undefined;
     }
 }
 
@@ -1351,7 +1375,7 @@ class StreamSettings extends XrayCommonClass {
         this.httpupgrade = httpupgradeSettings;
         this.xhttp = xhttpSettings;
         this.hysteria = hysteriaSettings;
-        this.finalmask = finalmask;
+        this.finalmask = finalmask || new FinalMaskStreamSettings();
         this.sockopt = sockopt;
     }
 
@@ -1412,10 +1436,11 @@ class StreamSettings extends XrayCommonClass {
     }
 
     set sockoptSwitch(value) {
-        this.sockopt = value ? new SockoptStreamSettings() : undefined;
+        this.sockopt = value ? (this.sockopt || new SockoptStreamSettings()) : undefined;
     }
 
     static fromJson(json = {}) {
+        json = json || {};
         return new StreamSettings(
             json.network,
             json.security,
@@ -1434,7 +1459,7 @@ class StreamSettings extends XrayCommonClass {
         );
     }
 
-    toJson() {
+    toJson(protocol) {
         const network = this.network;
         return {
             network: network,
@@ -1449,7 +1474,7 @@ class StreamSettings extends XrayCommonClass {
             httpupgradeSettings: network === 'httpupgrade' ? this.httpupgrade.toJson() : undefined,
             xhttpSettings: network === 'xhttp' ? this.xhttp.toJson() : undefined,
             hysteriaSettings: network === 'hysteria' ? this.hysteria.toJson() : undefined,
-            finalmask: this.hasFinalMask ? this.finalmask.toJson() : undefined,
+            finalmask: this.hasFinalMask ? this.finalmask.toJsonForNetwork(network, protocol) : undefined,
             sockopt: this.sockopt != undefined ? this.sockopt.toJson() : undefined,
         };
     }
@@ -2323,7 +2348,7 @@ class Inbound extends XrayCommonClass {
     toJson() {
         let streamSettings;
         if (this.canEnableStream() || this.stream?.sockopt) {
-            streamSettings = this.stream.toJson();
+            streamSettings = this.stream.toJson(this.protocol);
         }
         return {
             port: this.port,
