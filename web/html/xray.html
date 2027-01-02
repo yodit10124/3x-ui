@@ -79,7 +79,7 @@
   </a-layout>
 </a-layout>
 {{template "page/body_scripts" .}}
-<script src="{{ .base_path }}assets/js/model/outbound.js?{{ .asset_ver }}&pt=20270102-04"></script>
+<script src="{{ .base_path }}assets/js/model/outbound.js?{{ .asset_ver }}&pt=20270102-05"></script>
 <script src="{{ .base_path }}assets/codemirror/codemirror.min.js?{{ .cur_ver }}"></script>
 <script src="{{ .base_path }}assets/codemirror/javascript.js?{{ .cur_ver }}"></script>
 <script src="{{ .base_path }}assets/codemirror/jshint.js?{{ .cur_ver }}"></script>
@@ -613,10 +613,26 @@
         }
         this.templateSettings = newTemplateSettings;
       },
+      getRoutingRules(create = false) {
+        const settings = this.templateSettings;
+        if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return null;
+        if (settings.routing == null) {
+          if (!create) return null;
+          this.$set(settings, 'routing', { rules: [] });
+        }
+        const routing = settings.routing;
+        if (typeof routing !== 'object' || Array.isArray(routing)) return null;
+        if (routing.rules == null) {
+          if (!create) return null;
+          this.$set(routing, 'rules', []);
+        }
+        return Array.isArray(routing.rules) ? routing.rules : null;
+      },
       // XR-03: basic controls own only simple single-criterion rules;
       // complex rules (extra conditions) must not be merged/deleted.
       isBasicRoutingRule(rule, property, outboundTag) {
         return rule != null &&
+          typeof rule === 'object' && !Array.isArray(rule) &&
           rule.outboundTag === outboundTag &&
           Array.isArray(rule[property]) &&
           (rule.type == null || rule.type === 'field') &&
@@ -624,62 +640,56 @@
             ['type', 'outboundTag', property].includes(key));
       },
       templateRuleGetter(routeSettings) {
-        const {
-          property,
-          outboundTag
-        } = routeSettings;
-        let result = [];
+        const { property, outboundTag } = routeSettings;
         const rules = this.templateSettings?.routing?.rules;
-        if (Array.isArray(rules)) {
-          rules.forEach((routingRule) => {
-            if (this.isBasicRoutingRule(routingRule, property, outboundTag)) {
-              result.push(...routingRule[property]);
-            }
-          });
+        if (!Array.isArray(rules)) return [];
+        const result = new Set();
+        for (const rule of rules) {
+          if (!this.isBasicRoutingRule(rule, property, outboundTag)) continue;
+          for (const value of rule[property]) result.add(value);
         }
-        return result;
+        return Array.from(result);
       },
       templateRuleSetter(routeSettings) {
-        const {
-          data,
-          property,
-          outboundTag
-        } = routeSettings;
-        const newTemplateSettings = this.templateSettings;
-        if (!newTemplateSettings) return;
-        newTemplateSettings.routing ??= { rules: [] };
-        newTemplateSettings.routing.rules ??= [];
-        const currentProperty = this.templateRuleGetter({
-          outboundTag,
-          property
+        const { data, property, outboundTag } = routeSettings;
+        if (!Array.isArray(data)) return;
+        if (typeof property !== 'string' || property === '') return;
+        if (typeof outboundTag !== 'string' || outboundTag === '') return;
+        const requested = Array.from(new Set(data));
+        const rules = this.getRoutingRules(requested.length > 0);
+        if (!rules) return;
+        const matches = [];
+        const existing = new Set();
+        rules.forEach((rule, index) => {
+          if (!this.isBasicRoutingRule(rule, property, outboundTag)) return;
+          matches.push(index);
+          for (const value of rule[property]) existing.add(value);
         });
-        if (currentProperty.length == 0) {
-          if (data.length === 0) return;
-          const propertyRule = {
-            type: "field",
-            outboundTag,
-            [property]: data
-          };
-          newTemplateSettings.routing.rules.push(propertyRule);
-        } else {
-          const newRules = [];
-          let insertedOnce = false;
-          newTemplateSettings.routing.rules.forEach(
-            (routingRule) => {
-              if (this.isBasicRoutingRule(routingRule, property, outboundTag)) {
-                if (!insertedOnce && data.length > 0) {
-                  insertedOnce = true;
-                  routingRule[property] = data;
-                  newRules.push(routingRule);
-                }
-              } else {
-                newRules.push(routingRule);
-              }
-            }
-          );
-          newTemplateSettings.routing.rules = newRules;
+        if (matches.length === 0) {
+          if (requested.length === 0) return;
+          rules.push({ type: 'field', outboundTag, [property]: requested.slice() });
+          return;
         }
-        this.templateSettings = newTemplateSettings;
+        // Position-preserving: retained values stay in their original
+        // rule; additions append to the last matching basic rule.
+        // Never consolidate across rule boundaries (precedence).
+        const wanted = new Set(requested);
+        const additions = requested.filter(value => !existing.has(value));
+        const lastMatch = matches[matches.length - 1];
+        const matchedIndexes = new Set(matches);
+        const nextRules = [];
+        rules.forEach((rule, index) => {
+          if (!matchedIndexes.has(index)) { nextRules.push(rule); return; }
+          const retained = rule[property].filter(value => wanted.has(value));
+          if (index === lastMatch) retained.push(...additions);
+          if (retained.length === 0) return;
+          const unchanged = retained.length === rule[property].length &&
+            retained.every((value, i) => value === rule[property][i]);
+          nextRules.push(unchanged ? rule : { ...rule, [property]: retained });
+        });
+        const changed = nextRules.length !== rules.length ||
+          nextRules.some((rule, index) => rule !== rules[index]);
+        if (changed) this.$set(this.templateSettings.routing, 'rules', nextRules);
       },
       changeCode() {
         if (this.cm != null) {
@@ -1181,34 +1191,45 @@
           title: '{{ i18n "pages.xray.rules.add"}}',
           okText: '{{ i18n "pages.xray.rules.add" }}',
           confirm: (rule) => {
-            ruleModal.loading();
-            if (JSON.stringify(rule).length > 3) {
-              this.templateSettings.routing.rules.push(rule);
-              this.routingRuleSettings = JSON.stringify(this.templateSettings.routing.rules);
+            const rules = this.getRoutingRules(true);
+            if (!rules) {
+              ruleModal.validationError = 'Routing rules must be a JSON array.';
+              return;
             }
+            ruleModal.loading();
+            rules.push(rule);
+            this.routingRuleSettings = JSON.stringify(rules);
             ruleModal.close();
           },
           isEdit: false
         });
       },
       editRule(index) {
+        const rules = this.getRoutingRules();
+        if (!rules || !Number.isInteger(index) || index < 0 || index >= rules.length) return;
+        const original = rules[index];
+        if (!original || typeof original !== 'object' || Array.isArray(original)) return;
         ruleModal.show({
           title: '{{ i18n "pages.xray.rules.edit"}} ' + (index + 1),
-          rule: app.templateSettings.routing.rules[index],
+          rule: original,
           confirm: (rule) => {
-            ruleModal.loading();
-            if (JSON.stringify(rule).length > 3) {
-              this.templateSettings.routing.rules[index] = rule;
-              this.routingRuleSettings = JSON.stringify(this.templateSettings.routing.rules);
+            const current = this.getRoutingRules();
+            if (!current || current[index] !== original) {
+              ruleModal.validationError = 'The routing rules changed. Reopen the rule editor.';
+              return;
             }
+            ruleModal.loading();
+            current.splice(index, 1, rule);
+            this.routingRuleSettings = JSON.stringify(current);
             ruleModal.close();
           },
           isEdit: true
         });
       },
       replaceRule(old_index, new_index) {
-        const rules = this.templateSettings.routing.rules;
-        if (!Array.isArray(rules)) return;
+        const rules = this.getRoutingRules();
+        if (!rules) return;
+        if (!Number.isInteger(old_index) || !Number.isInteger(new_index)) return;
         if (old_index < 0 || old_index >= rules.length) return;
         const target = Math.max(0, Math.min(new_index, rules.length - 1));
         if (old_index === target) return;
@@ -1217,7 +1238,8 @@
         this.routingRuleSettings = JSON.stringify(rules);
       },
       deleteRule(index) {
-        const rules = this.templateSettings.routing.rules;
+        const rules = this.getRoutingRules();
+        if (!rules || !Number.isInteger(index) || index < 0 || index >= rules.length) return;
         rules.splice(index, 1);
         this.routingRuleSettings = JSON.stringify(rules);
       },
