@@ -714,6 +714,7 @@ class TlsStreamSettings extends XrayCommonClass {
     }
 
     addCert() {
+        if (!Array.isArray(this.certs)) this.certs = [];
         this.certs.push(new TlsStreamSettings.Cert());
     }
 

@@ -901,6 +901,27 @@ class FinalMaskStreamSettings extends CommonClass {
         }
         return result;
     }
+
+    // Masks only apply to compatible transports (same eligibility as the
+    // form's add buttons); drop the rest at serialization, like the
+    // per-network settings above, instead of persisting masks the chosen
+    // transport cannot use. The model keeps them, so switching back in
+    // the same session restores them, and the editor stays visible so
+    // stale masks can still be deleted explicitly.
+    toJsonForNetwork(network) {
+        const result = {};
+        if (['raw', 'tcp', 'httpupgrade', 'ws', 'grpc', 'xhttp'].includes(network)
+            && this.tcp && this.tcp.length > 0) {
+            result.tcp = this.tcp.map(t => t.toJson());
+        }
+        if (['kcp', 'hysteria'].includes(network) && this.udp && this.udp.length > 0) {
+            result.udp = this.udp.map(udp => udp.toJson());
+        }
+        if (this.quicParams) {
+            result.quicParams = this.quicParams.toJson();
+        }
+        return Object.keys(result).length > 0 ? result : undefined;
+    }
 }
 
 class StreamSettings extends CommonClass {
@@ -1010,7 +1031,7 @@ class StreamSettings extends CommonClass {
             httpupgradeSettings: network === 'httpupgrade' ? this.httpupgrade.toJson() : undefined,
             xhttpSettings: network === 'xhttp' ? this.xhttp.toJson() : undefined,
             hysteriaSettings: network === 'hysteria' ? this.hysteria.toJson() : undefined,
-            finalmask: this.hasFinalMask ? this.finalmask.toJson() : undefined,
+            finalmask: this.hasFinalMask ? this.finalmask.toJsonForNetwork(network) : undefined,
             sockopt: this.sockopt != undefined ? this.sockopt.toJson() : undefined,
         };
     }

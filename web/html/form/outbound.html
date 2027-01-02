@@ -360,14 +360,14 @@
             <a-input v-model.trim="outbound.settings.user"></a-input>
           </a-form-item>
           <a-form-item label='{{ i18n "password" }}'>
-            <a-input v-model.trim="outbound.settings.pass"></a-input>
+            <a-input v-model="outbound.settings.pass"></a-input>
           </a-form-item>
         </template>
 
         <!-- trojan/shadowsocks -->
         <template v-if="[Protocols.Trojan, Protocols.Shadowsocks].includes(outbound.protocol)">
           <a-form-item label='{{ i18n "password" }}'>
-            <a-input v-model.trim="outbound.settings.password"></a-input>
+            <a-input v-model="outbound.settings.password"></a-input>
           </a-form-item>
         </template>
 
@@ -503,10 +503,10 @@
           <a-form-item label="Min Upload Interval (Ms)" v-if="outbound.stream.xhttp.mode === 'packet-up'">
             <a-input v-model.trim="outbound.stream.xhttp.scMinPostsIntervalMs"></a-input>
           </a-form-item>
-          <a-form-item label="Max Concurrency" v-if="!outbound.stream.xhttp.xmux.maxConnections">
+          <a-form-item label="Max Concurrency" v-if="!outbound.stream.xhttp.xmux.maxConnections || outbound.stream.xhttp.xmux.maxConcurrency">
             <a-input v-model="outbound.stream.xhttp.xmux.maxConcurrency"></a-input>
           </a-form-item>
-          <a-form-item label="Max Connections" v-if="!outbound.stream.xhttp.xmux.maxConcurrency">
+          <a-form-item label="Max Connections" v-if="!outbound.stream.xhttp.xmux.maxConcurrency || outbound.stream.xhttp.xmux.maxConnections">
             <a-input v-model="outbound.stream.xhttp.xmux.maxConnections"></a-input>
           </a-form-item>
           <a-form-item label="Max Reuse Times">
@@ -526,7 +526,7 @@
         <!-- hysteria -->
         <template v-if="outbound.stream.network === 'hysteria'">
           <a-form-item label="Auth Password">
-            <a-input v-model.trim="outbound.stream.hysteria.auth"></a-input>
+            <a-input v-model="outbound.stream.hysteria.auth"></a-input>
           </a-form-item>
           <a-form-item label="Congestion">
             <a-select v-model="outbound.stream.hysteria.congestion" :dropdown-class-name="themeSwitcher.currentTheme">
@@ -623,7 +623,7 @@
             <!-- Sudoku (TCP) -->
             <template v-if="mask.type === 'sudoku'">
               <a-form-item label="Password">
-                <a-input v-model.trim="mask.settings.password" placeholder="Obfuscation password" />
+                <a-input v-model="mask.settings.password" placeholder="Obfuscation password" />
               </a-form-item>
               <a-form-item label="ASCII">
                 <a-input v-model.trim="mask.settings.ascii" placeholder="ASCII" />
@@ -677,7 +677,7 @@
                     </a-form-item>
                   </template>
                   <a-form-item v-else label="Packet">
-                    <a-input v-model.trim="item.packet" placeholder="binary data" />
+                    <a-input v-model="item.packet" placeholder="binary data" />
                   </a-form-item>
                 </template>
               </template>
@@ -715,7 +715,7 @@
                     </a-form-item>
                   </template>
                   <a-form-item label="Packet" v-else>
-                    <a-input v-model.trim="item.packet" placeholder="binary data" />
+                    <a-input v-model="item.packet" placeholder="binary data" />
                   </a-form-item>
                 </template>
               </template>
@@ -739,7 +739,7 @@
             </a-divider>
             <a-form-item label="Type">
               <a-select v-model="mask.type"
-                @change="(type) => { mask.settings = mask._getDefaultSettings(type, {}); if(outbound.stream.network === 'kcp') { outbound.stream.kcp.mtu = type === 'xdns' ? 900 : 1350; } }"
+                @change="(type) => { mask.settings = mask._getDefaultSettings(type, {}); }"
                 :dropdown-class-name="themeSwitcher.currentTheme">
                 <a-select-option v-if="outbound.protocol === Protocols.Hysteria" value="salamander">
                   Salamander (Hysteria2)</a-select-option>
@@ -760,7 +760,7 @@
               </a-select>
             </a-form-item>
             <a-form-item label="Password" v-if="['salamander', 'mkcp-aes128gcm'].includes(mask.type)">
-              <a-input v-model.trim="mask.settings.password" placeholder="Obfuscation password"></a-input>
+              <a-input v-model="mask.settings.password" placeholder="Obfuscation password"></a-input>
             </a-form-item>
             <a-form-item label="Domain" v-if="mask.type === 'header-dns'">
               <a-input v-model.trim="mask.settings.domain" placeholder="e.g., www.example.com"></a-input>
@@ -803,7 +803,7 @@
                   </a-form-item>
                 </template>
                 <a-form-item label="Packet" v-else>
-                  <a-input v-model.trim="n.packet" placeholder="binary data" />
+                  <a-input v-model="n.packet" placeholder="binary data" />
                 </a-form-item>
                 <a-form-item label="Delay">
                   <a-input v-model.trim="n.delay" placeholder="10-20" />
@@ -839,7 +839,7 @@
                   </a-form-item>
                 </template>
                 <a-form-item label="Packet" v-else>
-                  <a-input v-model.trim="c.packet" placeholder="binary data" />
+                  <a-input v-model="c.packet" placeholder="binary data" />
                 </a-form-item>
               </template>
               <a-divider :style="{ margin: '0' }"></a-divider>
@@ -871,7 +871,7 @@
                   </a-form-item>
                 </template>
                 <a-form-item label="Packet" v-else>
-                  <a-input v-model.trim="s.packet" placeholder="binary data" />
+                  <a-input v-model="s.packet" placeholder="binary data" />
                 </a-form-item>
               </template>
             </template>

@@ -501,6 +501,7 @@
   function refreshIPs(email) {
     return HttpUtil.post(`/panel/api/inbounds/clientIps/${email}`).then((msg) => {
       if (!msg.success) {
+        if (msg.msg) app.$message.error(msg.msg);
         return {
           text: 'No IP Record',
           array: []
@@ -609,7 +610,7 @@
       this.dbInbound = new DBInbound(dbInbound);
       this.clientSettings = this.inbound.clients ? this.inbound.clients[index] : null;
       this.isExpired = this.inbound.clients ? this.inbound.isExpiry(index) : this.dbInbound.isExpiry;
-      this.clientStats = this.inbound.clients ? (this.dbInbound.clientStats.find(row => row.email === this
+      this.clientStats = (this.inbound.clients && this.clientSettings) ? (this.dbInbound.clientStats.find(row => row.email === this
         .clientSettings.email) || null) : null;
 
       if (
@@ -620,8 +621,8 @@
           Protocols.SHADOWSOCKS
         ].includes(this.inbound.protocol)
       ) {
-        if (app.ipLimitEnable && this.clientSettings.limitIp) {
-          refreshIPs(this.clientStats.email).then((result) => {
+        if (app.ipLimitEnable && this.clientSettings && this.clientSettings.limitIp && this.clientSettings.email) {
+          refreshIPs(this.clientSettings.email).then((result) => {
             this.clientIps = result.text;
             this.clientIpsArray = result.array;
           })
@@ -724,13 +725,13 @@
         return ColorUtils.usageColor(stats.up + stats.down, app.trafficDiff, stats.total);
       },
       getRemStats() {
-        remained = this.infoModal.clientStats.total - this.infoModal.clientStats.up - this.infoModal.clientStats
+        const remained = this.infoModal.clientStats.total - this.infoModal.clientStats.up - this.infoModal.clientStats
           .down;
         return remained > 0 ? SizeFormatter.sizeFormat(remained) : '-';
       },
       refreshIPs() {
         this.refreshing = true;
-        refreshIPs(this.infoModal.clientStats.email)
+        refreshIPs((this.infoModal.clientStats && this.infoModal.clientStats.email) || (this.infoModal.clientSettings && this.infoModal.clientSettings.email) || '')
           .then((result) => {
             this.infoModal.clientIps = result.text;
             this.infoModal.clientIpsArray = result.array;
@@ -740,9 +741,10 @@
           });
       },
       clearClientIps() {
-        HttpUtil.post(`/panel/api/inbounds/clearClientIps/${this.infoModal.clientStats.email}`)
+        HttpUtil.post(`/panel/api/inbounds/clearClientIps/${(this.infoModal.clientStats && this.infoModal.clientStats.email) || (this.infoModal.clientSettings && this.infoModal.clientSettings.email) || ''}`)
           .then((msg) => {
             if (!msg.success) {
+              if (msg.msg) app.$message.error(msg.msg);
               return;
             }
             this.infoModal.clientIps = 'No IP Record';

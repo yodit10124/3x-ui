@@ -44,6 +44,7 @@
         confirm: null,
         duplicateTag: false,
         emptySelector: false,
+        isValid: false,
         balancer: {
             tag: '',
             strategy: 'random',
@@ -97,16 +98,12 @@
             this.confirmLoading = loading;
         },
         check() {
-            if (this.balancer.tag == '' || this.balancerTags.includes(this.balancer.tag)) {
-                this.duplicateTag = true;
-                this.isValid = false;
-            } else {
-                this.duplicateTag = false;
-                this.isValid = true;
-            }
+            this.duplicateTag = this.balancer.tag == '' || this.balancerTags.includes(this.balancer.tag);
+            this.isValid = !this.duplicateTag && !this.emptySelector;
         },
         checkSelector() {
             this.emptySelector = this.balancer.selector.length == 0;
+            this.isValid = !this.duplicateTag && !this.emptySelector;
         }
     };
 

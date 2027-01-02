@@ -63,6 +63,9 @@
       <a-switch v-model="inbound.stream.tls.enableSessionResumption"></a-switch>
     </a-form-item>
     <a-divider :style="{ margin: '3px 0' }"></a-divider>
+    <a-form-item label=" " v-if="!inbound.stream.tls.certs || inbound.stream.tls.certs.length === 0">
+      <a-button icon="plus" type="primary" size="small" @click="inbound.stream.tls.addCert()"></a-button>
+    </a-form-item>
     <template v-for="cert,index in inbound.stream.tls.certs">
       <a-form-item label='{{ i18n "certificate" }}'>
         <a-radio-group v-model="cert.useFile" button-style="solid"
