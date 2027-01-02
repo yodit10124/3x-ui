@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 
 	"github.com/mhsanaei/3x-ui/v2/config"
+	"github.com/mhsanaei/3x-ui/v2/database"
+	"github.com/mhsanaei/3x-ui/v2/util/common"
+
+	"gorm.io/gorm"
 )
 
 // XraySettingService provides business logic for Xray configuration management.
@@ -28,6 +32,37 @@ func (s *XraySettingService) SaveXraySetting(newXraySettings string) error {
 		return err
 	}
 	return s.SettingService.saveSetting("xrayTemplateConfig", hoisted)
+}
+
+// SaveXraySettingAndTestUrl persists the template and the outbound
+// test URL in one transaction (XR-06): the panel Save is presented as
+// all-or-nothing, so a failure on the second write must not leave the
+// first one committed.
+func (s *XraySettingService) SaveXraySettingAndTestUrl(newXraySettings, testUrl string) error {
+	newXraySettings = UnwrapXrayTemplateConfig(newXraySettings)
+	if err := s.CheckXrayConfig(newXraySettings); err != nil {
+		return err
+	}
+	hoisted, err := EnsureStatsRouting(newXraySettings)
+	if err != nil {
+		return err
+	}
+	if err := validateSettingValue("xrayTemplateConfig", hoisted); err != nil {
+		return err
+	}
+	if err := validateSettingValue("xrayOutboundTestUrl", testUrl); err != nil {
+		return err
+	}
+	db := database.GetDB()
+	if db == nil {
+		return common.NewError("database is not initialized")
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := s.SettingService.saveSettingTo(tx, "xrayTemplateConfig", hoisted); err != nil {
+			return err
+		}
+		return s.SettingService.saveSettingTo(tx, "xrayOutboundTestUrl", testUrl)
+	})
 }
 
 func (s *XraySettingService) CheckXrayConfig(XrayTemplateConfig string) error {

@@ -26,10 +26,10 @@
                 <a-row :style="{ display: 'flex', flexWrap: 'wrap', alignItems: 'center' }">
                   <a-col :xs="24" :sm="10" :style="{ padding: '4px' }">
                     <a-space direction="horizontal">
-                      <a-button type="primary" :disabled="saveBtnDisable" @click="updateXraySetting">
+                      <a-button type="primary" :disabled="saveBtnDisable || saving" @click="updateXraySetting">
                         {{ i18n "pages.xray.save" }}
                       </a-button>
-                      <a-button type="danger" :disabled="!saveBtnDisable" @click="restartXray">
+                      <a-button type="danger" :disabled="!saveBtnDisable || editorJsonInvalid || saving" @click="restartXray">
                         {{ i18n "pages.xray.restart" }}
                       </a-button>
                       <a-popover v-if="restartResult" :overlay-class-name="themeSwitcher.currentTheme">
@@ -250,7 +250,10 @@
       outboundsTraffic: [],
       outboundTestStates: {}, // Track testing state and results for each outbound
       saveBtnDisable: true,
+      saving: false,
+      editorJsonInvalid: false,
       refreshing: false,
+      refreshPending: false,
       restartResult: '',
       showAlert: false,
       customGeoAliasLabelSuffix: '{{ i18n "pages.index.customGeoAliasLabelSuffix" }}',
@@ -513,7 +516,7 @@
           this.outboundsTraffic = msg.obj;
         }
       },
-      async getXraySetting() {
+      async getXraySetting(submitted = null) {
         const msg = await HttpUtil.post("/panel/xray/");
 
         if (msg.success) {
@@ -521,26 +524,47 @@
             this.loadingStates.fetched = true
           }
 
-          result = JSON.parse(msg.obj);
-          xs = JSON.stringify(result.xraySetting, null, 2);
+          const result = JSON.parse(msg.obj);
+          const xs = JSON.stringify(result.xraySetting, null, 2);
+          const url = result.outboundTestUrl || 'https://www.google.com/generate_204';
           this.oldXraySetting = xs;
-          this.xraySetting = xs;
+          // XR-05: keep edits made while the post-save reload was in flight.
+          if (!submitted || this.xraySetting === submitted.xraySetting) {
+            this.xraySetting = xs;
+          }
           this.inboundTags = result.inboundTags;
           this.clientReverseTags = result.clientReverseTags || [];
-          this.outboundTestUrl = result.outboundTestUrl || 'https://www.google.com/generate_204';
-          this.oldOutboundTestUrl = this.outboundTestUrl;
-          this.saveBtnDisable = true;
+          this.oldOutboundTestUrl = url;
+          if (!submitted || this.outboundTestUrl === submitted.outboundTestUrl) {
+            this.outboundTestUrl = url;
+          }
+          this.saveBtnDisable = this.editorJsonInvalid ||
+            (this.oldXraySetting === this.xraySetting &&
+             this.oldOutboundTestUrl === this.outboundTestUrl);
         }
       },
       async updateXraySetting() {
-        this.loading(true);
-        const msg = await HttpUtil.post("/panel/xray/update", {
+        // XR-04: never save the stale model while the visible editor
+        // holds invalid JSON.
+        if (this.saving || this.editorJsonInvalid) return;
+        if (this.cm && !this.isJsonString(this.cm.getValue())) return;
+        const submitted = {
           xraySetting: this.xraySetting,
-          outboundTestUrl: this.outboundTestUrl || 'https://www.google.com/generate_204'
-        });
-        this.loading(false);
-        if (msg.success) {
-          await this.getXraySetting();
+          outboundTestUrl: this.outboundTestUrl
+        };
+        this.saving = true;
+        this.loading(true);
+        try {
+          const msg = await HttpUtil.post("/panel/xray/update", {
+            xraySetting: submitted.xraySetting,
+            outboundTestUrl: submitted.outboundTestUrl || 'https://www.google.com/generate_204'
+          });
+          if (msg.success) {
+            await this.getXraySetting(submitted);
+          }
+        } finally {
+          this.saving = false;
+          this.loading(false);
         }
       },
       async restartXray() {
@@ -565,8 +589,12 @@
         const msg = await HttpUtil.get("/panel/setting/getDefaultJsonConfig");
         this.loading(false);
         if (msg.success) {
-          this.templateSettings = JSON.parse(JSON.stringify(msg.obj, null, 2));
-          this.saveBtnDisable = true;
+          const defaults = typeof msg.obj === 'string' ? JSON.parse(msg.obj) : msg.obj;
+          if (!defaults || typeof defaults !== 'object' || Array.isArray(defaults)) return;
+          this.templateSettings = defaults;
+          this.saveBtnDisable = this.editorJsonInvalid ||
+            (this.oldXraySetting === this.xraySetting &&
+             this.oldOutboundTestUrl === this.outboundTestUrl);
         }
       },
       changePage(pageKey) {
@@ -575,8 +603,8 @@
       },
       syncRulesWithOutbound(tag, setting) {
         const newTemplateSettings = this.templateSettings;
-        const haveRules = newTemplateSettings.routing.rules.some((r) => r?.outboundTag === tag);
-        const outboundIndex = newTemplateSettings.outbounds.findIndex((o) => o.tag === tag);
+        const haveRules = (newTemplateSettings.routing?.rules || []).some((r) => r?.outboundTag === tag);
+        const outboundIndex = (newTemplateSettings.outbounds || []).findIndex((o) => o.tag === tag);
         if (!haveRules && outboundIndex > 0) {
           newTemplateSettings.outbounds.splice(outboundIndex, 1);
         }
@@ -585,24 +613,29 @@
         }
         this.templateSettings = newTemplateSettings;
       },
+      // XR-03: basic controls own only simple single-criterion rules;
+      // complex rules (extra conditions) must not be merged/deleted.
+      isBasicRoutingRule(rule, property, outboundTag) {
+        return rule != null &&
+          rule.outboundTag === outboundTag &&
+          Array.isArray(rule[property]) &&
+          (rule.type == null || rule.type === 'field') &&
+          Object.keys(rule).every(key =>
+            ['type', 'outboundTag', property].includes(key));
+      },
       templateRuleGetter(routeSettings) {
         const {
           property,
           outboundTag
         } = routeSettings;
         let result = [];
-        if (this.templateSettings != null) {
-          this.templateSettings.routing.rules.forEach(
-            (routingRule) => {
-              if (
-                routingRule.hasOwnProperty(property) &&
-                routingRule.hasOwnProperty("outboundTag") &&
-                routingRule.outboundTag === outboundTag
-              ) {
-                result.push(...routingRule[property]);
-              }
+        const rules = this.templateSettings?.routing?.rules;
+        if (Array.isArray(rules)) {
+          rules.forEach((routingRule) => {
+            if (this.isBasicRoutingRule(routingRule, property, outboundTag)) {
+              result.push(...routingRule[property]);
             }
-          );
+          });
         }
         return result;
       },
@@ -612,13 +645,16 @@
           property,
           outboundTag
         } = routeSettings;
-        const oldTemplateSettings = this.templateSettings;
-        const newTemplateSettings = oldTemplateSettings;
-        currentProperty = this.templateRuleGetter({
+        const newTemplateSettings = this.templateSettings;
+        if (!newTemplateSettings) return;
+        newTemplateSettings.routing ??= { rules: [] };
+        newTemplateSettings.routing.rules ??= [];
+        const currentProperty = this.templateRuleGetter({
           outboundTag,
           property
-        })
+        });
         if (currentProperty.length == 0) {
+          if (data.length === 0) return;
           const propertyRule = {
             type: "field",
             outboundTag,
@@ -627,14 +663,10 @@
           newTemplateSettings.routing.rules.push(propertyRule);
         } else {
           const newRules = [];
-          insertedOnce = false;
+          let insertedOnce = false;
           newTemplateSettings.routing.rules.forEach(
             (routingRule) => {
-              if (
-                routingRule.hasOwnProperty(property) &&
-                routingRule.hasOwnProperty("outboundTag") &&
-                routingRule.outboundTag === outboundTag
-              ) {
+              if (this.isBasicRoutingRule(routingRule, property, outboundTag)) {
                 if (!insertedOnce && data.length > 0) {
                   insertedOnce = true;
                   routingRule[property] = data;
@@ -653,12 +685,15 @@
         if (this.cm != null) {
           this.cm.toTextArea();
         }
-        textAreaObj = document.getElementById('xraySetting');
+        const textAreaObj = document.getElementById('xraySetting');
+        if (!textAreaObj) return;
         textAreaObj.value = this[this.advSettings];
         this.cm = CodeMirror.fromTextArea(textAreaObj, this.cmOptions);
+        this.editorJsonInvalid = !this.isJsonString(this.cm.getValue());
         this.cm.on('change', editor => {
-          value = editor.getValue();
-          if (this.isJsonString(value)) {
+          const value = editor.getValue();
+          this.editorJsonInvalid = !this.isJsonString(value);
+          if (!this.editorJsonInvalid) {
             this[this.advSettings] = value;
           }
         });
@@ -669,14 +704,18 @@
         }
         if (this.obsSettings == '') {
           this.cm = null;
+          this.editorJsonInvalid = false;
           return
         }
-        textAreaObj = document.getElementById('obsSetting');
+        const textAreaObj = document.getElementById('obsSetting');
+        if (!textAreaObj) return;
         textAreaObj.value = this[this.obsSettings];
         this.cm = CodeMirror.fromTextArea(textAreaObj, this.cmOptions);
+        this.editorJsonInvalid = !this.isJsonString(this.cm.getValue());
         this.cm.on('change', editor => {
-          value = editor.getValue();
-          if (this.isJsonString(value)) {
+          const value = editor.getValue();
+          this.editorJsonInvalid = !this.isJsonString(value);
+          if (!this.editorJsonInvalid) {
             this[this.obsSettings] = value;
           }
         });
@@ -749,23 +788,23 @@
         return this.csv(value).join(', ');
       },
       findOutboundAddress(o) {
-        serverObj = null;
+        let serverObj = null;
         switch (o.protocol) {
           case Protocols.VMess:
-            serverObj = o.settings.vnext;
+            serverObj = o.settings?.vnext;
             break;
           case Protocols.VLESS:
-            return [o.settings?.address + ':' + o.settings?.port];
+          case Protocols.DNS:
+            return o.settings?.address != null && o.settings?.port != null
+              ? [o.settings.address + ':' + o.settings.port] : [];
           case Protocols.HTTP:
           case Protocols.Socks:
           case Protocols.Shadowsocks:
           case Protocols.Trojan:
-            serverObj = o.settings.servers;
+            serverObj = o.settings?.servers;
             break;
-          case Protocols.DNS:
-            return [o.settings?.address + ':' + o.settings?.port];
           case Protocols.Wireguard:
-            return o.settings.peers.map(peer => peer.endpoint);
+            return (o.settings?.peers || []).map(peer => peer.endpoint);
           default:
             return null;
         }
@@ -788,13 +827,25 @@
         });
       },
       editOutbound(index) {
+        const oldTag = this.templateSettings.outbounds[index]?.tag;
         outModal.show({
           title: '{{ i18n "pages.xray.outbound.editOutbound"}} ' + (index + 1),
           outbound: app.templateSettings.outbounds[index],
           confirm: (outbound) => {
             outModal.loading();
-            this.templateSettings.outbounds[index] = outbound;
-            this.outboundSettings = JSON.stringify(this.templateSettings.outbounds);
+            const settings = this.templateSettings;
+            settings.outbounds[index] = outbound;
+            // XR-09: propagate tag renames to routing/balancer refs.
+            if (oldTag && oldTag !== outbound.tag) {
+              (settings.routing?.rules || []).forEach(rule => {
+                if (rule.outboundTag === oldTag) rule.outboundTag = outbound.tag;
+              });
+              (settings.routing?.balancers || []).forEach(balancer => {
+                if (balancer.fallbackTag === oldTag) balancer.fallbackTag = outbound.tag;
+              });
+            }
+            this.templateSettings = settings;
+            this.outboundTestStates = {};
             outModal.close();
           },
           isEdit: true,
@@ -802,12 +853,12 @@
         });
       },
       deleteOutbound(index) {
-        outbounds = this.templateSettings.outbounds;
+        const outbounds = this.templateSettings.outbounds;
         outbounds.splice(index, 1);
         this.outboundSettings = JSON.stringify(outbounds);
       },
       setFirstOutbound(index) {
-        outbounds = this.templateSettings.outbounds;
+        const outbounds = this.templateSettings.outbounds;
         outbounds.splice(0, 0, outbounds.splice(index, 1)[0]);
         this.outboundSettings = JSON.stringify(outbounds);
       },
@@ -824,17 +875,10 @@
           return;
         }
 
-        // Initialize test state for this outbound if not exists
-        if (!this.outboundTestStates[index]) {
-          this.$set(this.outboundTestStates, index, {
-            testing: false,
-            result: null
-          });
-        }
-
-        // Set testing state
-        this.$set(this.outboundTestStates[index], 'testing', true);
-        this.$set(this.outboundTestStates[index], 'result', null);
+        // XR-07: identity-tagged state; mutations clear the map, so a
+        // late response for a moved/edited row is dropped.
+        const state = { testing: true, result: null };
+        this.$set(this.outboundTestStates, index, state);
 
         try {
           const outboundJSON = JSON.stringify(outbound);
@@ -845,7 +889,7 @@
             allOutbounds: allOutboundsJSON
           });
 
-          // Update test state
+          if (this.outboundTestStates[index] !== state) return;
           this.$set(this.outboundTestStates[index], 'testing', false);
 
           if (msg.success && msg.obj) {
@@ -869,6 +913,7 @@
             Vue.prototype.$message.error(msg.msg || '{{ i18n "pages.xray.outbound.testError" }}');
           }
         } catch (error) {
+          if (this.outboundTestStates[index] !== state) return;
           this.$set(this.outboundTestStates[index], 'testing', false);
           this.$set(this.outboundTestStates[index], 'result', {
             success: false,
@@ -878,21 +923,17 @@
         }
       },
       async refreshOutboundTraffic() {
-        if (!this.refreshing) {
-          this.refreshing = true;
-          await this.getOutboundsTraffic();
-
-          data = []
-          if (this.templateSettings != null) {
-            this.templateSettings.outbounds.forEach((o, index) => {
-              data.push({
-                'key': index,
-                ...o
-              });
-            });
-          }
-
-          this.outboundData = data;
+        if (this.refreshing) {
+          this.refreshPending = true;
+          return;
+        }
+        this.refreshing = true;
+        try {
+          do {
+            this.refreshPending = false;
+            await this.getOutboundsTraffic();
+          } while (this.refreshPending);
+        } finally {
           this.refreshing = false;
         }
       },
@@ -921,27 +962,18 @@
           },
           confirm: (balancer) => {
             balancerModal.loading();
-            newTemplateSettings = this.templateSettings;
+            const newTemplateSettings = this.templateSettings;
+            newTemplateSettings.routing ??= { rules: [] };
             if (newTemplateSettings.routing.balancers == undefined) {
               newTemplateSettings.routing.balancers = [];
             }
-            const originalBalancer = newTemplateSettings.routing.balancers[index] || {};
-            let tmpBalancer = {
-              ...originalBalancer,
+            const tmpBalancer = {
               'tag': balancer.tag,
               'selector': balancer.selector,
               'fallbackTag': balancer.fallbackTag
             };
-            const oldStrategy = originalBalancer.strategy?.type ?? 'random';
-            const newStrategy = balancer.strategy || 'random';
-            if (newStrategy !== oldStrategy) {
-              if (newStrategy === 'random') {
-                delete tmpBalancer.strategy;
-              } else {
-                tmpBalancer.strategy = {
-                  'type': newStrategy
-                };
-              }
+            if (balancer.strategy && balancer.strategy !== 'random') {
+              tmpBalancer.strategy = { 'type': balancer.strategy };
             }
             newTemplateSettings.routing.balancers.push(tmpBalancer);
             this.templateSettings = newTemplateSettings;
@@ -961,9 +993,12 @@
           balancer: this.balancersData[index],
           confirm: (balancer) => {
             balancerModal.loading();
-            newTemplateSettings = this.templateSettings;
-
-            let tmpBalancer = {
+            const newTemplateSettings = this.templateSettings;
+            // XR-02: preserve strategy settings/extra fields when the
+            // strategy type is unchanged.
+            const originalBalancer = newTemplateSettings.routing.balancers[index] || {};
+            const tmpBalancer = {
+              ...originalBalancer,
               'tag': balancer.tag,
               'selector': balancer.selector,
               'fallbackTag': balancer.fallbackTag
@@ -979,10 +1014,14 @@
                 .subjectSelector.filter(s => s != oldTag);
             }
 
-            if (balancer.strategy && balancer.strategy != 'random') {
-              tmpBalancer.strategy = {
-                'type': balancer.strategy
-              };
+            const oldStrategy = originalBalancer.strategy?.type ?? 'random';
+            const newStrategy = balancer.strategy || 'random';
+            if (newStrategy !== oldStrategy) {
+              if (newStrategy === 'random') {
+                delete tmpBalancer.strategy;
+              } else {
+                tmpBalancer.strategy = { 'type': newStrategy };
+              }
             }
 
             newTemplateSettings.routing.balancers[index] = tmpBalancer;
@@ -1003,7 +1042,7 @@
         });
       },
       updateObservatorySelectors() {
-        newTemplateSettings = this.templateSettings;
+        const newTemplateSettings = this.templateSettings;
         const leastPings = this.balancersData.filter((b) => b.strategy == 'leastPing');
         const leastLoads = this.balancersData.filter((b) =>
           b.strategy === 'leastLoad' ||
@@ -1040,7 +1079,7 @@
         this.changeObsCode();
       },
       deleteBalancer(index) {
-        newTemplateSettings = this.templateSettings;
+        const newTemplateSettings = this.templateSettings;
 
         // Remove from balancers
         const removedBalancer = this.balancersData.splice(index, 1)[0];
@@ -1081,7 +1120,7 @@
         dnsModal.show({
           title: '{{ i18n "pages.xray.dns.add" }}',
           confirm: (dnsServer) => {
-            dnsServers = this.dnsServers;
+            const dnsServers = this.dnsServers;
             dnsServers.push(dnsServer);
             this.dnsServers = dnsServers;
             dnsModal.close();
@@ -1094,7 +1133,7 @@
           title: '{{ i18n "pages.xray.dns.edit" }} #' + (index + 1),
           dnsServer: this.dnsServers[index],
           confirm: (dnsServer) => {
-            dnsServers = this.dnsServers;
+            const dnsServers = this.dnsServers;
             dnsServers[index] = dnsServer;
             this.dnsServers = dnsServers;
             dnsModal.close();
@@ -1103,7 +1142,7 @@
         });
       },
       deleteDNSServer(index) {
-        newDnsServers = this.dnsServers;
+        const newDnsServers = this.dnsServers;
         newDnsServers.splice(index, 1);
         this.dnsServers = newDnsServers;
       },
@@ -1111,7 +1150,7 @@
         fakednsModal.show({
           title: '{{ i18n "pages.xray.fakedns.add" }}',
           confirm: (item) => {
-            fakeDns = this.fakeDns ?? [];
+            const fakeDns = this.fakeDns ?? [];
             fakeDns.push(item);
             this.fakeDns = fakeDns;
             fakednsModal.close();
@@ -1124,7 +1163,7 @@
           title: '{{ i18n "pages.xray.fakedns.edit" }} #' + (index + 1),
           fakeDns: this.fakeDns[index],
           confirm: (item) => {
-            fakeDns = this.fakeDns;
+            const fakeDns = this.fakeDns;
             fakeDns[index] = item;
             this.fakeDns = fakeDns;
             fakednsModal.close();
@@ -1133,7 +1172,7 @@
         });
       },
       deleteFakedns(index) {
-        fakeDns = this.fakeDns;
+        const fakeDns = this.fakeDns;
         fakeDns.splice(index, 1);
         this.fakeDns = fakeDns;
       },
@@ -1178,7 +1217,7 @@
         this.routingRuleSettings = JSON.stringify(rules);
       },
       deleteRule(index) {
-        rules = this.templateSettings.routing.rules;
+        const rules = this.templateSettings.routing.rules;
         rules.splice(index, 1);
         this.routingRuleSettings = JSON.stringify(rules);
       },
@@ -1217,6 +1256,8 @@
         this.showAlert = true;
       }
       await this.getXraySetting();
+      if (!this.loadingStates.fetched) return;
+      await this.$nextTick();
       // Sidebar section pages (/panel/routing etc.) open on their tab;
       // run the same per-tab setup a manual tab switch would.
       {{ if .xray_tab }}this.changePage('{{ .xray_tab }}');{{ end }}
@@ -1244,8 +1285,8 @@
 
       while (true) {
         await PromiseUtil.sleep(800);
-        this.saveBtnDisable = this.oldXraySetting === this.xraySetting && this.oldOutboundTestUrl === this
-          .outboundTestUrl;
+        this.saveBtnDisable = this.editorJsonInvalid ||
+          (this.oldXraySetting === this.xraySetting && this.oldOutboundTestUrl === this.outboundTestUrl);
       }
     },
     computed: {
@@ -1265,7 +1306,7 @@
           return this.templateSettings ? JSON.stringify(this.templateSettings.inbounds, null, 2) : null;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           newTemplateSettings.inbounds = JSON.parse(newValue);
           this.templateSettings = newTemplateSettings;
         },
@@ -1275,16 +1316,17 @@
           return this.templateSettings ? JSON.stringify(this.templateSettings.outbounds, null, 2) : null;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           newTemplateSettings.outbounds = JSON.parse(newValue);
           this.templateSettings = newTemplateSettings;
+          this.outboundTestStates = {};
         },
       },
       outboundData: {
         get: function() {
-          data = []
+          const data = [];
           if (this.templateSettings != null) {
-            this.templateSettings.outbounds.forEach((o, index) => {
+            (this.templateSettings.outbounds || []).forEach((o, index) => {
               data.push({
                 'key': index,
                 ...o
@@ -1299,16 +1341,17 @@
           return this.templateSettings ? JSON.stringify(this.templateSettings.routing.rules, null, 2) : null;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
+          newTemplateSettings.routing ??= { rules: [] };
           newTemplateSettings.routing.rules = JSON.parse(newValue);
           this.templateSettings = newTemplateSettings;
         },
       },
       routingRuleData: {
         get: function() {
-          data = [];
+          const data = [];;
           if (this.templateSettings != null) {
-            this.templateSettings.routing.rules.forEach((r, index) => {
+            (this.templateSettings.routing?.rules || []).forEach((r, index) => {
               data.push({
                 'key': index,
                 ...r
@@ -1327,7 +1370,7 @@
       },
       balancersData: {
         get: function() {
-          data = []
+          const data = [];
           if (this.templateSettings != null && this.templateSettings.routing != null && this.templateSettings
             .routing.balancers != null) {
             this.templateSettings.routing.balancers.forEach((o, index) => {
@@ -1349,7 +1392,7 @@
             null;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           newTemplateSettings.observatory = JSON.parse(newValue);
           this.templateSettings = newTemplateSettings;
         },
@@ -1360,7 +1403,7 @@
             null, 2) : null;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           newTemplateSettings.burstObservatory = JSON.parse(newValue);
           this.templateSettings = newTemplateSettings;
         },
@@ -1374,15 +1417,16 @@
       freedomStrategy: {
         get: function() {
           if (!this.templateSettings) return "AsIs";
-          freedomOutbound = this.templateSettings.outbounds.find((o) => o.protocol === "freedom" && o.tag ==
+          const freedomOutbound = (this.templateSettings.outbounds || []).find((o) => o.protocol === "freedom" && o.tag ==
             "direct");
           if (!freedomOutbound) return "AsIs";
           if (!freedomOutbound.settings || !freedomOutbound.settings.domainStrategy) return "AsIs";
           return freedomOutbound.settings.domainStrategy;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
-          freedomOutboundIndex = newTemplateSettings.outbounds.findIndex((o) => o.protocol === "freedom" && o
+          const newTemplateSettings = this.templateSettings;
+          newTemplateSettings.outbounds ??= [];
+          const freedomOutboundIndex = newTemplateSettings.outbounds.findIndex((o) => o.protocol === "freedom" && o
             .tag == "direct");
           if (freedomOutboundIndex == -1) {
             newTemplateSettings.outbounds.push({
@@ -1409,7 +1453,8 @@
           return this.templateSettings.routing.domainStrategy;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
+          newTemplateSettings.routing ??= { rules: [] };
           newTemplateSettings.routing.domainStrategy = newValue;
           this.templateSettings = newTemplateSettings;
         }
@@ -1421,7 +1466,8 @@
           return this.templateSettings.log.loglevel;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
+          newTemplateSettings.log ??= {};
           newTemplateSettings.log.loglevel = newValue;
           this.templateSettings = newTemplateSettings;
         }
@@ -1433,7 +1479,8 @@
           return this.templateSettings.log.access;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
+          newTemplateSettings.log ??= {};
           newTemplateSettings.log.access = newValue;
           this.templateSettings = newTemplateSettings;
         }
@@ -1444,7 +1491,8 @@
           return this.templateSettings.log.error;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
+          newTemplateSettings.log ??= {};
           newTemplateSettings.log.error = newValue;
           this.templateSettings = newTemplateSettings;
         }
@@ -1456,55 +1504,56 @@
           return this.templateSettings.log.dnsLog;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
+          newTemplateSettings.log ??= {};
           newTemplateSettings.log.dnsLog = newValue;
           this.templateSettings = newTemplateSettings;
         }
       },
       statsInboundUplink: {
         get: function() {
-          if (!this.templateSettings || !this.templateSettings.policy.system || !this.templateSettings.policy
-            .system.statsInboundUplink) return false;
-          return this.templateSettings.policy.system.statsInboundUplink;
+          return this.templateSettings?.policy?.system?.statsInboundUplink ?? false;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
+          newTemplateSettings.policy ??= {};
+          newTemplateSettings.policy.system ??= {};
           newTemplateSettings.policy.system.statsInboundUplink = newValue;
           this.templateSettings = newTemplateSettings;
         }
       },
       statsInboundDownlink: {
         get: function() {
-          if (!this.templateSettings || !this.templateSettings.policy.system || !this.templateSettings.policy
-            .system.statsInboundDownlink) return false;
-          return this.templateSettings.policy.system.statsInboundDownlink;
+          return this.templateSettings?.policy?.system?.statsInboundDownlink ?? false;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
+          newTemplateSettings.policy ??= {};
+          newTemplateSettings.policy.system ??= {};
           newTemplateSettings.policy.system.statsInboundDownlink = newValue;
           this.templateSettings = newTemplateSettings;
         }
       },
       statsOutboundUplink: {
         get: function() {
-          if (!this.templateSettings || !this.templateSettings.policy.system || !this.templateSettings.policy
-            .system.statsOutboundUplink) return false;
-          return this.templateSettings.policy.system.statsOutboundUplink;
+          return this.templateSettings?.policy?.system?.statsOutboundUplink ?? false;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
+          newTemplateSettings.policy ??= {};
+          newTemplateSettings.policy.system ??= {};
           newTemplateSettings.policy.system.statsOutboundUplink = newValue;
           this.templateSettings = newTemplateSettings;
         }
       },
       statsOutboundDownlink: {
         get: function() {
-          if (!this.templateSettings || !this.templateSettings.policy.system || !this.templateSettings.policy
-            .system.statsOutboundDownlink) return false;
-          return this.templateSettings.policy.system.statsOutboundDownlink;
+          return this.templateSettings?.policy?.system?.statsOutboundDownlink ?? false;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
+          newTemplateSettings.policy ??= {};
+          newTemplateSettings.policy.system ??= {};
           newTemplateSettings.policy.system.statsOutboundDownlink = newValue;
           this.templateSettings = newTemplateSettings;
         }
@@ -1516,7 +1565,8 @@
           return this.templateSettings.log.maskAddress;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
+          newTemplateSettings.log ??= {};
           newTemplateSettings.log.maskAddress = newValue;
           this.templateSettings = newTemplateSettings;
         }
@@ -1632,7 +1682,7 @@
           return this.templateSettings ? this.templateSettings.dns != null : false;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           if (newValue) {
             newTemplateSettings.dns = {
               servers: [],
@@ -1653,7 +1703,7 @@
           return this.enableDNS ? this.templateSettings.dns.tag : "";
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           newTemplateSettings.dns.tag = newValue;
           this.templateSettings = newTemplateSettings;
         }
@@ -1663,7 +1713,7 @@
           return this.enableDNS ? this.templateSettings.dns.clientIp : null;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           if (newValue) {
             newTemplateSettings.dns.clientIp = newValue;
           } else {
@@ -1677,7 +1727,7 @@
           return this.enableDNS ? this.templateSettings.dns.disableCache : false;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           if (newValue) {
             newTemplateSettings.dns.disableCache = newValue;
           } else {
@@ -1691,7 +1741,7 @@
           return this.enableDNS ? this.templateSettings.dns.disableFallback : false;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           if (newValue) {
             newTemplateSettings.dns.disableFallback = newValue;
           } else {
@@ -1705,7 +1755,7 @@
           return this.enableDNS ? this.templateSettings.dns.disableFallbackIfMatch : false;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           if (newValue) {
             newTemplateSettings.dns.disableFallbackIfMatch = newValue;
           } else {
@@ -1719,7 +1769,7 @@
           return this.enableDNS ? (this.templateSettings.dns.enableParallelQuery || false) : false;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           if (newValue) {
             newTemplateSettings.dns.enableParallelQuery = newValue;
           } else {
@@ -1733,7 +1783,7 @@
           return this.enableDNS ? this.templateSettings.dns.useSystemHosts : false;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           if (newValue) {
             newTemplateSettings.dns.useSystemHosts = newValue;
           } else {
@@ -1747,7 +1797,7 @@
           return this.enableDNS ? this.templateSettings.dns.queryStrategy : null;
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           newTemplateSettings.dns.queryStrategy = newValue;
           this.templateSettings = newTemplateSettings;
         }
@@ -1757,7 +1807,7 @@
           return this.enableDNS ? this.templateSettings.dns.servers : [];
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           newTemplateSettings.dns.servers = newValue;
           this.templateSettings = newTemplateSettings;
         }
@@ -1767,7 +1817,7 @@
           return this.templateSettings && this.templateSettings.fakedns ? this.templateSettings.fakedns : [];
         },
         set: function(newValue) {
-          newTemplateSettings = this.templateSettings;
+          const newTemplateSettings = this.templateSettings;
           if (this.enableDNS) {
             newTemplateSettings.fakedns = newValue.length > 0 ? newValue : null;
           } else {
