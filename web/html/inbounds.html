@@ -264,8 +264,8 @@
                             </span>
                           </a-menu-item>
                           <a-menu-item v-if="isMobile">
-                            <a-switch size="small" v-model="dbInbound.enable"
-                              @change="switchEnable(dbInbound.id,dbInbound.enable)"></a-switch>
+                            <a-switch size="small" :checked="dbInbound.enable"
+                              @change="state => switchEnable(dbInbound.id, state)"></a-switch>
                             {{ i18n "pages.inbounds.enable" }}
                           </a-menu-item>
                         </a-menu>
@@ -408,8 +408,8 @@
                         ]]</a-tag>
                     </template>
                     <template slot="enable" slot-scope="text, dbInbound">
-                      <a-switch v-model="dbInbound.enable"
-                        @change="switchEnable(dbInbound.id,dbInbound.enable)"></a-switch>
+                      <a-switch :checked="dbInbound.enable"
+                        @change="state => switchEnable(dbInbound.id, state)"></a-switch>
                     </template>
                     <template slot="expiryTime" slot-scope="text, dbInbound">
                       <a-popover v-if="dbInbound.expiryTime > 0" :overlay-class-name="themeSwitcher.currentTheme">
@@ -633,7 +633,7 @@
                       </a-popover>
                     </template>
                     <template slot="expandedRowRender" slot-scope="record">
-                      <a-table :row-key="client => client.id"
+                      <a-table :row-key="client => client.email"
                         :columns="isMobile ? innerMobileColumns : innerColumns"
                         :data-source="getInboundClients(record)"
                         :pagination=pagination(getInboundClients(record))
@@ -1044,6 +1044,8 @@
       lastOnlineMap: {},
       isRefreshEnabled: localStorage.getItem("isRefreshEnabled") === "true" ? true : false,
       refreshing: false,
+      refreshLoopRunning: false,
+      refreshGeneration: 0,
       refreshInterval: Number(localStorage.getItem("refreshInterval")) || 5000,
       remarkModel: '-ieo',
       datepicker: 'gregorian',
@@ -1094,7 +1096,10 @@
             dbInbound.down = summary.down;
             if (summary.total !== undefined) dbInbound.total = summary.total;
             if (summary.allTime !== undefined) dbInbound.allTime = summary.allTime;
-            if (summary.enable !== undefined) dbInbound.enable = summary.enable;
+            if (summary.enable !== undefined && dbInbound.enable !== summary.enable) {
+              dbInbound.enable = summary.enable;
+              if (this.clientCount[summary.id]) touched.add(summary.id);
+            }
           }
         }
 
@@ -1121,20 +1126,24 @@
         }
       },
       async getDBInbounds() {
+        const generation = ++this.refreshGeneration;
         this.refreshing = true;
-        const msg = await HttpUtil.get('/panel/api/inbounds/list');
-        if (!msg.success) {
-          this.refreshing = false;
-          return;
+        try {
+          const msg = await HttpUtil.get('/panel/api/inbounds/list');
+          if (!msg || !msg.success || generation !== this.refreshGeneration) return;
+          const [last, online] = await Promise.all([
+            HttpUtil.post('/panel/api/inbounds/lastOnline'),
+            HttpUtil.post('/panel/api/inbounds/onlines')
+          ]);
+          if (generation !== this.refreshGeneration) return;
+          if (last && last.success && last.obj) this.lastOnlineMap = last.obj;
+          if (online && online.success) this.onlineClients = online.obj != null ? online.obj : [];
+          this.setInbounds(msg.obj);
+        } finally {
+          if (generation === this.refreshGeneration) {
+            this.refreshing = false;
+          }
         }
-
-        await this.getLastOnlineMap();
-        await this.getOnlineUsers();
-
-        this.setInbounds(msg.obj);
-        setTimeout(() => {
-          this.refreshing = false;
-        }, 500);
       },
       async getOnlineUsers() {
         const msg = await HttpUtil.post('/panel/api/inbounds/onlines');
@@ -1173,7 +1182,7 @@
         }
         for (const inbound of dbInbounds) {
           const dbInbound = new DBInbound(inbound);
-          to_inbound = dbInbound.toInbound()
+          const to_inbound = dbInbound.toInbound();
           this.inbounds.push(to_inbound);
           this.dbInbounds.push(dbInbound);
           if ([Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN, Protocols.SHADOWSOCKS, Protocols.HYSTERIA].includes(inbound
@@ -1203,9 +1212,9 @@
           expiring = [],
           online = [],
           comments = new Map();
-        clients = inbound.clients;
-        clientStats = dbInbound.clientStats
-        now = new Date().getTime()
+        const clients = inbound.clients;
+        const clientStats = Array.isArray(dbInbound.clientStats) ? dbInbound.clientStats : [];
+        const now = Date.now();
         if (clients) {
           clientCount = clients.length;
           if (dbInbound.enable) {
@@ -1378,9 +1387,10 @@
           okText: '{{ i18n "pages.inbounds.cloneInboundOk"}}',
           class: themeSwitcher.currentTheme,
           cancelText: '{{ i18n "cancel" }}',
-          onOk: () => {
+          onOk: async () => {
             const baseInbound = dbInbound.toInbound();
-            this.cloneInbound(baseInbound, dbInbound);
+            const ok = await this.cloneInbound(baseInbound, dbInbound);
+            if (!ok) throw new Error('Clone failed');
           },
         });
       },
@@ -1402,7 +1412,7 @@
           streamSettings: baseInbound.stream.toString(),
           sniffing: baseInbound.sniffing.toString(),
         };
-        await this.submit('/panel/api/inbounds/add', data, inModal);
+        return this.submit('/panel/api/inbounds/add', data);
       },
       openAddInbound() {
         inModal.show({
@@ -1416,7 +1426,8 @@
         });
       },
       openEditInbound(dbInboundId) {
-        dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        const dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        if (!dbInbound) return;
         const inbound = dbInbound.toInbound();
         inModal.show({
           title: '{{ i18n "pages.inbounds.modifyInbound"}}',
@@ -1425,7 +1436,7 @@
           inbound: inbound,
           dbInbound: dbInbound,
           confirm: async (inbound, dbInbound) => {
-            await this.updateInbound(inbound, dbInbound);
+            await this.updateInbound(inbound, dbInbound, inModal);
           },
           isEdit: true
         });
@@ -1457,7 +1468,7 @@
 
         await this.submit('/panel/api/inbounds/add', data, inModal);
       },
-      async updateInbound(inbound, dbInbound) {
+      async updateInbound(inbound, dbInbound, modal) {
         const data = {
           up: dbInbound.up,
           down: dbInbound.down,
@@ -1485,10 +1496,11 @@
         const formData = new FormData();
         Object.keys(data).forEach(key => formData.append(key, data[key]));
 
-        await this.submit(`/panel/api/inbounds/update/${dbInbound.id}`, formData, inModal);
+        return this.submit(`/panel/api/inbounds/update/${dbInbound.id}`, formData, modal);
       },
       openAddClient(dbInboundId) {
-        dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        const dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        if (!dbInbound) return;
         clientModal.show({
           title: '{{ i18n "pages.client.add"}}',
           okText: '{{ i18n "pages.client.submitAdd"}}',
@@ -1500,7 +1512,8 @@
         });
       },
       openAddBulkClient(dbInboundId) {
-        dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        const dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        if (!dbInbound) return;
         clientsBulkModal.show({
           title: '{{ i18n "pages.client.bulk"}} ' + dbInbound.remark,
           okText: '{{ i18n "pages.client.bulk"}}',
@@ -1511,11 +1524,11 @@
         });
       },
       openEditClient(dbInboundId, client) {
-        dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        const dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
         if (!dbInbound) return;
-        clients = this.getInboundClients(dbInbound);
+        const clients = this.getInboundClients(dbInbound);
         if (!clients || !Array.isArray(clients)) return;
-        index = this.findIndexOfClient(dbInbound.protocol, clients, client);
+        const index = this.findIndexOfClient(dbInbound.protocol, clients, client);
         if (index < 0) return;
         clientModal.show({
           title: '{{ i18n "pages.client.edit"}}',
@@ -1562,18 +1575,20 @@
         return this.submit(`/panel/api/inbounds/updateClient/${clientId}`, data, clientModal);
       },
       resetTraffic(dbInboundId) {
-        dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        const dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        if (!dbInbound) return;
         this.$confirm({
           title: '{{ i18n "pages.inbounds.resetTraffic"}}' + ' #' + dbInboundId,
           content: '{{ i18n "pages.inbounds.resetTrafficContent"}}',
           class: themeSwitcher.currentTheme,
           okText: '{{ i18n "reset"}}',
           cancelText: '{{ i18n "cancel"}}',
-          onOk: () => {
-            const inbound = dbInbound.toInbound();
-            dbInbound.up = 0;
-            dbInbound.down = 0;
-            this.updateInbound(inbound, dbInbound);
+          onOk: async () => {
+            const draft = new DBInbound(dbInbound);
+            draft.up = 0;
+            draft.down = 0;
+            const ok = await this.updateInbound(dbInbound.toInbound(), draft, undefined);
+            if (!ok) throw new Error('Traffic reset failed');
           },
         });
       },
@@ -1584,12 +1599,13 @@
           class: themeSwitcher.currentTheme,
           okText: '{{ i18n "delete"}}',
           cancelText: '{{ i18n "cancel"}}',
-          onOk: () => this.submit('/panel/api/inbounds/del/' + dbInboundId),
+          onOk: async () => { if (!await this.submit('/panel/api/inbounds/del/' + dbInboundId)) throw new Error('Operation failed'); },
         });
       },
       delClient(dbInboundId, client, confirmation = true) {
-        dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
-        clientId = this.getClientId(dbInbound.protocol, client);
+        const dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        if (!dbInbound) return;
+        const clientId = this.getClientId(dbInbound.protocol, client);
         if (confirmation) {
           this.$confirm({
             title: '{{ i18n "pages.inbounds.deleteClient"}}' + ' ' + client.email,
@@ -1597,7 +1613,7 @@
             class: themeSwitcher.currentTheme,
             okText: '{{ i18n "delete"}}',
             cancelText: '{{ i18n "cancel"}}',
-            onOk: () => this.submit(`/panel/api/inbounds/${dbInboundId}/delClient/${clientId}`),
+            onOk: async () => { if (!await this.submit(`/panel/api/inbounds/${dbInboundId}/delClient/${clientId}`)) throw new Error('Operation failed'); },
           });
         } else {
           this.submit(`/panel/api/inbounds/${dbInboundId}/delClient/${clientId}`);
@@ -1616,16 +1632,16 @@
         }
       },
       checkFallback(dbInbound) {
-        newDbInbound = new DBInbound(dbInbound);
+        const newDbInbound = new DBInbound(dbInbound);
         if (dbInbound.listen.startsWith("@")) {
-          rootInbound = this.inbounds.find((i) =>
+          const rootInbound = this.inbounds.find((i) =>
             i.isTcp && ['trojan', 'vless'].includes(i.protocol) &&
             i.settings.fallbacks.find(f => f.dest === dbInbound.listen)
           );
           if (rootInbound) {
             newDbInbound.listen = rootInbound.listen;
             newDbInbound.port = rootInbound.port;
-            newInbound = newDbInbound.toInbound();
+            const newInbound = newDbInbound.toInbound();
             newInbound.stream.security = rootInbound.stream.security;
             newInbound.stream.tls = rootInbound.stream.tls;
             newInbound.stream.externalProxy = rootInbound.stream.externalProxy;
@@ -1635,23 +1651,24 @@
         return newDbInbound;
       },
       showQrcode(dbInboundId, client) {
-        dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
-        newDbInbound = this.checkFallback(dbInbound);
+        const dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        if (!dbInbound) return;
+        const newDbInbound = this.checkFallback(dbInbound);
         qrModal.show('{{ i18n "qrCode"}}', newDbInbound, client);
       },
       showInfo(dbInboundId, client) {
-        dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        const dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
         if (!dbInbound) return;
-        index = 0;
+        let index = 0;
         if (dbInbound.isMultiUser()) {
-          inbound = dbInbound.toInbound();
-          clients = inbound && inbound.clients ? inbound.clients : null;
+          const inbound = dbInbound.toInbound();
+          const clients = inbound && inbound.clients ? inbound.clients : null;
           if (clients && Array.isArray(clients)) {
             index = this.findIndexOfClient(dbInbound.protocol, clients, client);
             if (index < 0) index = 0;
           }
         }
-        newDbInbound = this.checkFallback(dbInbound);
+        const newDbInbound = this.checkFallback(dbInbound);
         infoModal.show(newDbInbound, index);
       },
       // switchEnable toggles inbound.enable through a dedicated lightweight
@@ -1659,12 +1676,24 @@
       // inbound settings JSON (every client) just to flip a boolean — on a
       // 7000+ client inbound that meant a multi-MB request, an O(N) traffic
       // diff and a full xray-config rebuild for every click of the switch.
+      refreshInboundState(dbInbound) {
+        if (this.clientCount[dbInbound.id]) {
+          this.$set(this.clientCount, dbInbound.id,
+            this.getClientCounts(dbInbound, dbInbound.toInbound()));
+        }
+        if (this.enableFilter) {
+          this.filterInbounds();
+        } else {
+          this.searchInbounds(this.searchKey);
+        }
+      },
       async switchEnable(dbInboundId, state) {
         const dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
         if (!dbInbound) return;
 
         const previous = dbInbound.enable;
         dbInbound.enable = state; // optimistic: UI reflects the click immediately
+        this.refreshInboundState(dbInbound);
 
         const formData = new FormData();
         formData.append('enable', String(state));
@@ -1673,27 +1702,32 @@
           const msg = await HttpUtil.post(`/panel/api/inbounds/setEnable/${dbInboundId}`, formData);
           if (!msg || !msg.success) {
             dbInbound.enable = previous;
+            this.refreshInboundState(dbInbound);
           }
         } catch (e) {
           dbInbound.enable = previous;
+          this.refreshInboundState(dbInbound);
         }
       },
       async switchEnableClient(dbInboundId, client, state) {
         this.loading();
         try {
-          dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+          const dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
           if (!dbInbound) return;
 
-          inbound = dbInbound.toInbound();
-          clients = inbound && inbound.clients ? inbound.clients : null;
+          // Draft copy: toInbound() returns a cached model, so mutating
+          // it directly would keep a failed toggle applied locally.
+          const inbound = Inbound.fromJson(dbInbound.toInbound().toJson());
+          const clients = inbound && inbound.clients ? inbound.clients : null;
           if (!clients || !Array.isArray(clients)) return;
 
-          index = this.findIndexOfClient(dbInbound.protocol, clients, client);
+          const index = this.findIndexOfClient(dbInbound.protocol, clients, client);
           if (index < 0 || !clients[index]) return;
 
           clients[index].enable = typeof state === 'boolean' ? state : !!client.enable;
-          clientId = this.getClientId(dbInbound.protocol, clients[index]);
-          await this.updateClient(clients[index], dbInboundId, clientId);
+          const clientId = this.getClientId(dbInbound.protocol, clients[index]);
+          const ok = await this.updateClient(clients[index], dbInboundId, clientId);
+          if (!ok) await this.getDBInbounds();
         } finally {
           this.loading(false);
         }
@@ -1717,8 +1751,8 @@
             class: themeSwitcher.currentTheme,
             okText: '{{ i18n "reset"}}',
             cancelText: '{{ i18n "cancel"}}',
-            onOk: () => this.submit('/panel/api/inbounds/' + dbInboundId + '/resetClientTraffic/' + client
-              .email),
+            onOk: async () => { if (!await this.submit('/panel/api/inbounds/' + dbInboundId + '/resetClientTraffic/' + client
+              .email)) throw new Error('Operation failed'); },
           })
         } else {
           this.submit('/panel/api/inbounds/' + dbInboundId + '/resetClientTraffic/' + client.email);
@@ -1731,7 +1765,7 @@
           class: themeSwitcher.currentTheme,
           okText: '{{ i18n "reset"}}',
           cancelText: '{{ i18n "cancel"}}',
-          onOk: () => this.submit('/panel/api/inbounds/resetAllTraffics'),
+          onOk: async () => { if (!await this.submit('/panel/api/inbounds/resetAllTraffics')) throw new Error('Operation failed'); },
         });
       },
       resetAllClientTraffics(dbInboundId) {
@@ -1743,7 +1777,7 @@
           class: themeSwitcher.currentTheme,
           okText: '{{ i18n "reset"}}',
           cancelText: '{{ i18n "cancel"}}',
-          onOk: () => this.submit('/panel/api/inbounds/resetAllClientTraffics/' + dbInboundId),
+          onOk: async () => { if (!await this.submit('/panel/api/inbounds/resetAllClientTraffics/' + dbInboundId)) throw new Error('Operation failed'); },
         })
       },
       delDepletedClients(dbInboundId) {
@@ -1753,7 +1787,7 @@
           class: themeSwitcher.currentTheme,
           okText: '{{ i18n "delete"}}',
           cancelText: '{{ i18n "cancel"}}',
-          onOk: () => this.submit('/panel/api/inbounds/delDepletedClients/' + dbInboundId),
+          onOk: async () => { if (!await this.submit('/panel/api/inbounds/delDepletedClients/' + dbInboundId)) throw new Error('Operation failed'); },
         })
       },
       isExpiry(dbInbound, index) {
@@ -1821,9 +1855,9 @@
         return 100 * (clientStats.down + clientStats.up) / clientStats.total;
       },
       expireProgress(expTime, reset) {
-        now = new Date().getTime();
-        remainedSeconds = expTime < 0 ? -expTime / 1000 : (expTime - now) / 1000;
-        resetSeconds = reset * 86400;
+        const now = Date.now();
+        const remainedSeconds = expTime < 0 ? -expTime / 1000 : (expTime - now) / 1000;
+        const resetSeconds = reset * 86400;
         if (remainedSeconds >= resetSeconds) return 0;
         return 100 * (1 - (remainedSeconds / resetSeconds));
       },
@@ -1883,8 +1917,9 @@
         return this.getInboundClients(this.dbInbounds.find(row => row.id === dbInboundId)).length > 1;
       },
       inboundLinks(dbInboundId) {
-        dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
-        newDbInbound = this.checkFallback(dbInbound);
+        const dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        if (!dbInbound) return;
+        const newDbInbound = this.checkFallback(dbInbound);
         txtModal.show('{{ i18n "pages.inbounds.export"}}', newDbInbound.genInboundLinks(this.remarkModel),
           newDbInbound.remark);
       },
@@ -1895,9 +1930,10 @@
           value: '',
           okText: '{{ i18n "pages.inbounds.import" }}',
           confirm: async (dbInboundText) => {
-            await this.submit('/panel/api/inbounds/import', {
-              data: dbInboundText
-            }, promptModal);
+            // Backend reads c.PostForm("data"), so send a form field.
+            const form = new FormData();
+            form.append('data', dbInboundText);
+            await this.submit('/panel/api/inbounds/import', form, promptModal);
           },
         });
       },
@@ -1909,17 +1945,24 @@
         txtModal.show('{{ i18n "pages.inbounds.export"}}', copyText.join('\r\n'), 'All-Inbounds');
       },
       copy(dbInboundId) {
-        dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        const dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        if (!dbInbound) return;
         txtModal.show('{{ i18n "pages.inbounds.inboundData" }}', JSON.stringify(dbInbound, null, 2));
       },
       async startDataRefreshLoop() {
-        while (this.isRefreshEnabled) {
-          try {
-            await this.getDBInbounds();
-          } catch (e) {
-            console.error(e);
+        if (this.refreshLoopRunning) return;
+        this.refreshLoopRunning = true;
+        try {
+          while (this.isRefreshEnabled) {
+            try {
+              await this.getDBInbounds();
+            } catch (e) {
+              console.error(e);
+            }
+            await PromiseUtil.sleep(this.refreshInterval);
           }
-          await PromiseUtil.sleep(this.refreshInterval);
+        } finally {
+          this.refreshLoopRunning = false;
         }
       },
       toggleRefresh() {
@@ -1934,8 +1977,11 @@
       async manualRefresh() {
         if (!this.refreshing) {
           this.loadingStates.spinning = true;
-          await this.getDBInbounds();
-          this.loadingStates.spinning = false;
+          try {
+            await this.getDBInbounds();
+          } finally {
+            this.loadingStates.spinning = false;
+          }
         }
       },
       pagination(obj) {
@@ -1954,7 +2000,7 @@
             sizeOptions.push(obj.length.toString());
           }
 
-          p = {
+          const p = {
             showSizeChanger: true,
             size: 'small',
             position: 'bottom',
@@ -1968,6 +2014,7 @@
     },
     watch: {
       searchKey: Utils.debounce(function(newVal) {
+        if (this.enableFilter) return;
         this.searchInbounds(newVal);
       }, 500)
     },
@@ -1976,13 +2023,12 @@
         this.showAlert = true;
       }
       this.loading();
-      this.getDefaultSettings();
 
       // Bootstrap from REST first, then attach WebSocket subscriptions.
       // Doing this in order eliminates a race where an early `inbounds` push
       // fires getClientCounts() before this.onlineClients is populated,
       // leaving online[] empty for every inbound and breaking the filter.
-      this.getDBInbounds().then(() => {
+      this.getDefaultSettings().then(() => this.getDBInbounds()).then(() => {
         this.loading(false);
 
         if (!window.wsClient) {
@@ -1995,6 +2041,8 @@
         // Listen for inbounds updates
         window.wsClient.on('inbounds', (payload) => {
           if (payload && Array.isArray(payload)) {
+            ++this.refreshGeneration;
+            this.refreshing = false;
             // Use setInbounds to properly convert to DBInbound objects with methods
             this.setInbounds(payload);
           }
@@ -2104,6 +2152,9 @@
             }
           }
         });
+      }).catch(err => {
+        console.error(err);
+        this.loading(false);
       });
     },
     computed: {

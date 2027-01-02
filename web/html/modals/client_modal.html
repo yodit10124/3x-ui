@@ -50,14 +50,14 @@
             this.index = index === null ? this.clients.length : index;
             this.delayedStart = false;
             if (isEdit) {
-                if (this.this.clients[index].expiryTime < 0) {
+                if (this.clients[index].expiryTime < 0) {
                     this.delayedStart = true;
                 }
                 this.oldClientId = this.getClientId(dbInbound.protocol, this.clients[index]);
             } else {
                 this.addClient(this.inbound, this.clients);
             }
-            this.clientStats = this.dbInbound.clientStats.find(row => row.email === this.clients[this.index].email);
+            this.clientStats = (this.dbInbound.clientStats || []).find(row => row.email === this.clients[this.index].email);
             this.confirm = confirm;
         },
         getClientId(protocol, client) {
@@ -144,20 +144,19 @@
         methods: {
             async getDBClientIps(email) {
                 const msg = await HttpUtil.post(`/panel/api/inbounds/clientIps/${email}`);
-                if (!msg.success) {
-                    document.getElementById("clientIPs").value = msg.obj;
+                if (!msg || !msg.success) {
+                    document.getElementById("clientIPs").value = "";
                     return;
                 }
                 let ips = msg.obj;
                 if (typeof ips === 'string' && ips.startsWith('[') && ips.endsWith(']')) {
                     try {
                         ips = JSON.parse(ips);
-                        ips = Array.isArray(ips) ? ips.join("\n") : ips;
                     } catch (e) {
                         console.error('Error parsing JSON:', e);
                     }
                 }
-                document.getElementById("clientIPs").value = ips;
+                document.getElementById("clientIPs").value = Array.isArray(ips) ? ips.join("\n") : (ips ?? "");
             },
             async clearDBClientIps(email) {
                 try {
@@ -177,13 +176,20 @@
                     cancelText: '{{ i18n "cancel"}}',
                     onOk: async () => {
                         iconElement.disabled = true;
-                        const msg = await HttpUtil.postWithModal('/panel/api/inbounds/' +
-                            dbInboundId + '/resetClientTraffic/' + email);
-                        if (msg.success) {
-                            this.clientModal.clientStats.up = 0;
-                            this.clientModal.clientStats.down = 0;
+                        const stats = this.clientModal.clientStats;
+                        try {
+                            // app.submit refreshes the main list + client
+                            // counts after a successful reset.
+                            const ok = await app.submit('/panel/api/inbounds/' +
+                                dbInboundId + '/resetClientTraffic/' + email);
+                            if (!ok) throw new Error('Traffic reset failed');
+                            if (stats) {
+                                stats.up = 0;
+                                stats.down = 0;
+                            }
+                        } finally {
+                            iconElement.disabled = false;
                         }
-                        iconElement.disabled = false;
                     },
                 })
             },

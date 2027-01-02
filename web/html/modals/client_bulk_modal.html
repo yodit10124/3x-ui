@@ -129,13 +129,8 @@
         ok() {
             let clients = [];
             let method = clientsBulkModal.emailMethod;
-            if (method > 1) {
-                let start = clientsBulkModal.firstNum;
-                let end = clientsBulkModal.lastNum + 1;
-            } else {
-                let start = 0;
-                let end = clientsBulkModal.quantity;
-            }
+            const start = method > 1 ? clientsBulkModal.firstNum : 0;
+            const end = method > 1 ? clientsBulkModal.lastNum + 1 : clientsBulkModal.quantity;
             let prefix = (method > 0 && clientsBulkModal.emailPrefix.length > 0) ? clientsBulkModal.emailPrefix : "";
             let useNum = (method > 1);
             let postfix = (method > 2 && clientsBulkModal.emailPostfix.length > 0) ? clientsBulkModal.emailPostfix : "";
