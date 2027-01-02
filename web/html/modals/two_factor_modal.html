@@ -1,6 +1,6 @@
 {{define "modals/twoFactorModal"}}
 <a-modal id="two-factor-modal" v-model="twoFactorModal.visible" :title="twoFactorModal.title" :closable="true"
-    :class="themeSwitcher.currentTheme">
+    @cancel="twoFactorModal.cancel" :class="themeSwitcher.currentTheme">
     <template v-if="twoFactorModal.type === 'set'">
         <p>{{ i18n "pages.settings.security.twoFactorModalSteps" }}</p>
         <a-divider></a-divider>
@@ -62,6 +62,7 @@
             type = 'set',
             confirm = (success) => {}
         }) {
+            this.enteredCode = "";
             this.title = title;
             this.description = description;
             this.token = token;

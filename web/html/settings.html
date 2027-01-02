@@ -6,7 +6,7 @@
   <a-sidebar></a-sidebar>
   <a-layout id="content-layout">
     <a-layout-content>
-      <a-spin :spinning="loadingStates.spinning" :delay="500" tip='{{ i18n "loading"}}' size="large">
+      <a-spin :spinning="loadingStates.spinning" :delay="0" tip='{{ i18n "loading"}}' size="large">
         <transition name="list" appear>
           <a-alert type="error" v-if="allSetting.mustChangePassword" :style="{ marginBottom: '10px' }"
             message="Security action required" show-icon>
@@ -38,9 +38,9 @@
                   <a-row :style="{ display: 'flex', flexWrap: 'wrap', alignItems: 'center' }">
                     <a-col :xs="24" :sm="10" :style="{ padding: '4px' }">
                       <a-space direction="horizontal">
-                        <a-button type="primary" :disabled="saveBtnDisable" @click="updateAllSetting">{{ i18n
+                        <a-button type="primary" :disabled="saveBtnDisable || loadingStates.spinning" @click="updateAllSetting">{{ i18n
                           "pages.settings.save" }}</a-button>
-                        <a-button type="danger" :disabled="!saveBtnDisable" @click="restartPanel">{{ i18n
+                        <a-button type="danger" :disabled="!loadingStates.fetched || !saveBtnDisable || loadingStates.spinning" @click="restartPanel">{{ i18n
                           "pages.settings.restartPanel" }}</a-button>
                       </a-space>
                     </a-col>
@@ -104,7 +104,6 @@
       },
       oldAllSetting: new AllSetting(),
       allSetting: new AllSetting(),
-      saveBtnDisable: true,
       entryHost: null,
       entryPort: null,
       entryProtocol: null,
@@ -127,11 +126,11 @@
       }],
       remarkSample: '',
       get remarkModel() {
-        rm = this.allSetting.remarkModel;
+        const rm = this.allSetting.remarkModel;
         return rm.length > 1 ? rm.substring(1).split('') : [];
       },
       set remarkModel(value) {
-        rs = this.allSetting.remarkModel[0];
+        const rs = this.allSetting.remarkModel[0];
         this.allSetting.remarkModel = rs + value.join('');
         this.changeRemarkSample();
       },
@@ -149,7 +148,7 @@
         this.allSetting.datepicker = value;
       },
       changeRemarkSample() {
-        sample = []
+        const sample = [];
         this.remarkModel.forEach(r => sample.push(this.remarkModels[r]));
         this.remarkSample = sample.length == 0 ? '' : sample.join(this.remarkSeparator);
       }
@@ -160,6 +159,10 @@
       },
       _isIp(h) {
         if (typeof h !== "string") return false;
+        if (h.startsWith("[") && h.endsWith("]")) {
+          h = h.slice(1, -1);
+          if (!h.includes(":")) return false;
+        }
 
         // IPv4: four dot-separated octets 0-255
         const v4 = h.split(".");
@@ -194,7 +197,6 @@
           this.oldAllSetting = new AllSetting(msg.obj);
           this.allSetting = new AllSetting(msg.obj);
           app.changeRemarkSample();
-          this.saveBtnDisable = true;
         }
       },
       async loadInboundTags() {
@@ -209,11 +211,24 @@
         }
       },
       async updateAllSetting() {
+        if (this.loadingStates.spinning) return;
+        // SET-04: two-factor toast only after persistence succeeds.
+        const twoFactorChanged =
+          this.oldAllSetting.twoFactorEnable !== this.allSetting.twoFactorEnable;
+        const twoFactorEnabled = this.allSetting.twoFactorEnable;
         this.loading(true);
-        const msg = await HttpUtil.post("/panel/setting/update", this.allSetting);
-        this.loading(false);
-        if (msg.success) {
-          await this.getAllSetting();
+        try {
+          const msg = await HttpUtil.post("/panel/setting/update", this.allSetting);
+          if (msg && msg.success) {
+            if (twoFactorChanged) {
+              this.$message.success(twoFactorEnabled
+                ? '{{ i18n "pages.settings.security.twoFactorModalSetSuccess" }}'
+                : '{{ i18n "pages.settings.security.twoFactorModalDeleteSuccess" }}');
+            }
+            await this.getAllSetting();
+          }
+        } finally {
+          this.loading(false);
         }
       },
       async updateUser() {
@@ -251,16 +266,18 @@
         }
       },
       async restartPanel() {
-        await new Promise(resolve => {
+        const confirmed = await new Promise(resolve => {
           this.$confirm({
             title: '{{ i18n "pages.settings.restartPanel" }}',
             content: '{{ i18n "pages.settings.restartPanelDesc" }}',
             class: themeSwitcher.currentTheme,
             okText: '{{ i18n "sure" }}',
             cancelText: '{{ i18n "cancel" }}',
-            onOk: () => resolve(),
+            onOk: () => resolve(true),
+            onCancel: () => resolve(false),
           });
         });
+        if (!confirmed) return;
         this.loading(true);
         const msg = await HttpUtil.post("/panel/setting/restartPanel");
         this.loading(false);
@@ -300,7 +317,9 @@
           finalPort = String(webPort);
         }
 
-        const url = new URL(`${newProtocol}//${finalHost}`);
+        const hostForUrl = finalHost.includes(":") && !finalHost.startsWith("[")
+          ? `[${finalHost}]` : finalHost;
+        const url = new URL(`${newProtocol}//${hostForUrl}`);
         if (finalPort) url.port = finalPort;
         url.pathname = `/${base}panel/settings`;
 
@@ -316,9 +335,6 @@
             type: 'set',
             confirm: (success) => {
               if (success) {
-                Vue.prototype.$message['success'](
-                  '{{ i18n "pages.settings.security.twoFactorModalSetSuccess" }}')
-
                 this.allSetting.twoFactorToken = newTwoFactorToken
               }
 
@@ -333,9 +349,6 @@
             type: 'confirm',
             confirm: (success) => {
               if (success) {
-                Vue.prototype.$message['success'](
-                  '{{ i18n "pages.settings.security.twoFactorModalDeleteSuccess" }}')
-
                 this.allSetting.twoFactorEnable = false
                 this.allSetting.twoFactorToken = ""
               }
@@ -345,6 +358,10 @@
       },
     },
     computed: {
+      saveBtnDisable() {
+        return !this.loadingStates.fetched ||
+          this.oldAllSetting.equals(this.allSetting);
+      },
       ldapInboundTagList: {
         get: function() {
           const csv = this.allSetting.ldapInboundTags || "";
@@ -360,7 +377,7 @@
           var alerts = []
           if (window.location.protocol !== "https:") alerts.push('{{ i18n "secAlertSSL" }}');
           if (this.allSetting.webPort === 2053) alerts.push('{{ i18n "secAlertPanelPort" }}');
-          panelPath = window.location.pathname.split('/').length < 4
+          const panelPath = window.location.pathname.split('/').length < 4
           if (panelPath && this.allSetting.webBasePath == '/') alerts.push('{{ i18n "secAlertPanelURI" }}');
           return alerts
         }
@@ -373,10 +390,6 @@
       this.entryIsIP = this._isIp(this.entryHost);
       await this.getAllSetting();
       await this.loadInboundTags();
-      while (true) {
-        await PromiseUtil.sleep(1000);
-        this.saveBtnDisable = this.oldAllSetting.equals(this.allSetting);
-      }
     }
   });
 </script>
