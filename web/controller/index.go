@@ -325,5 +325,7 @@ func (a *IndexController) logout(c *gin.Context) {
 			hub.CloseSessionClients(sessionID)
 		}
 	}
-	c.Redirect(http.StatusTemporaryRedirect, c.GetString("base_path"))
+	// 303: logout arrives as POST but the base path only serves GET;
+	// 307 would preserve POST and 405 on the follow-up request.
+	c.Redirect(http.StatusSeeOther, c.GetString("base_path"))
 }

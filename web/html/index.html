@@ -408,7 +408,7 @@
                 <a-tooltip :overlay-class-name="themeSwitcher.currentTheme">
                   <template slot="title">{{ i18n "pages.index.customGeoDownload" }}</template>
                   <a-button type="link" size="small" icon="reload" @click="downloadCustomGeo(record.id)"
-                    :loading="customGeoActionId === record.id"></a-button>
+                    :loading="!!customGeoPending[record.id]"></a-button>
                 </a-tooltip>
                 <a-tooltip :overlay-class-name="themeSwitcher.currentTheme">
                   <template slot="title">{{ i18n "pages.index.customGeoDelete" }}</template>
@@ -443,7 +443,7 @@
       </a-form-item>
     </a-form>
   </a-modal>
-  <a-modal id="log-modal" v-model="logModal.visible" :closable="true" @cancel="() => logModal.visible = false"
+  <a-modal id="log-modal" v-model="logModal.visible" :closable="true" @cancel="logModal.hide()"
     :class="themeSwitcher.currentTheme" width="800px" footer="">
     <template slot="title">
       {{ i18n "pages.index.logs" }}
@@ -483,7 +483,7 @@
     <div class="ant-input log-container" v-html="logModal.formattedLogs"></div>
   </a-modal>
   <a-modal id="xraylog-modal" v-model="xraylogModal.visible" :closable="true"
-    @cancel="() => xraylogModal.visible = false" :class="themeSwitcher.currentTheme" width="80vw" footer="">
+    @cancel="xraylogModal.hide()" :class="themeSwitcher.currentTheme" width="80vw" footer="">
     <template slot="title">
       {{ i18n "pages.index.logs" }}
       <a-icon :spin="xraylogModal.loading" type="sync" class="va-middle ml-10" :disabled="xraylogModal.loading"
@@ -813,7 +813,7 @@
         <polyline :points="points" fill="none" :stroke="stroke" :stroke-width="strokeWidth" stroke-linecap="round" stroke-linejoin="round"/>
         <circle v-if="showMarker && lastPoint" :cx="lastPoint[0]" :cy="lastPoint[1]" :r="markerRadius" :fill="stroke" />
         <!-- Hover marker/tooltip -->
-        <g v-if="showTooltip && hoverIdx >= 0">
+        <g v-if="showTooltip && hoverIdx >= 0 && hoverIdx < pointsArr.length">
           <line class="cpu-grid-h-line" :x1="pointsArr[hoverIdx][0]" :x2="pointsArr[hoverIdx][0]" :y1="paddingTop" :y2="paddingTop + drawHeight" stroke="rgba(0,0,0,0.2)" stroke-width="1" />
           <circle :cx="pointsArr[hoverIdx][0]" :cy="pointsArr[hoverIdx][1]" r="3.5" :fill="stroke" />
           <text class="cpu-grid-text" :x="pointsArr[hoverIdx][0]" :y="paddingTop + 12" text-anchor="middle" font-size="11" fill="rgba(0,0,0,0.8)" v-text="fmtHoverText()"></text>
@@ -982,6 +982,8 @@
     level: 'info',
     syslog: false,
     loading: false,
+    requestId: 0,
+    formattedLogs: '',
     show(logs) {
       this.visible = true;
       this.logs = logs;
@@ -993,7 +995,9 @@
       const levelColors = ["#3c89e8", "#008771", "#008771", "#f37b24", "#e04141", "#bcbcbc"];
 
       logs.forEach((log, index) => {
-        let [data, message] = log.split(" - ", 2);
+        const separator = log.indexOf(" - ");
+        const data = separator < 0 ? log : log.slice(0, separator);
+        let message = separator < 0 ? '' : log.slice(separator + 3);
         const parts = data.split(" ")
         if (index > 0) formattedLogs += '<br>';
 
@@ -1028,6 +1032,8 @@
       return formattedLogs;
     },
     hide() {
+      this.requestId++;
+      this.loading = false;
       this.visible = false;
     },
   };
@@ -1040,6 +1046,9 @@
     showBlocked: true,
     showProxy: true,
     loading: false,
+    requestId: 0,
+    filter: '',
+    formattedLogs: '',
     show(logs) {
       this.visible = true;
       this.logs = logs;
@@ -1097,6 +1106,8 @@
       return formattedLogs += "</table>";
     },
     hide() {
+      this.requestId++;
+      this.loading = false;
       this.visible = false;
     },
   };
@@ -1153,8 +1164,11 @@
       cpuHistoryLabels: [],
       cpuHistoryModal: {
         visible: false,
-        bucket: 2
+        bucket: 2,
+        requestId: 0
       },
+      pollInterval: null,
+      pollBusy: false,
       versionModal,
       panelUpdateModal,
       logModal,
@@ -1168,7 +1182,7 @@
       customGeoList: [],
       customGeoLoading: false,
       customGeoUpdatingAll: false,
-      customGeoActionId: null,
+      customGeoPending: {},
       customGeoModal: {
         visible: false,
         editId: null,
@@ -1193,18 +1207,16 @@
         try {
           const msg = await HttpUtil.get('/panel/api/server/status');
           if (msg.success) {
-            if (!this.loadingStates.fetched) {
-              this.loadingStates.fetched = true;
-            }
-
-            this.setStatus(msg.obj, true);
+            this.setStatus(msg.obj);
           }
         } catch (e) {
           console.error("Failed to get status:", e);
         }
       },
       setStatus(data) {
+        if (!data) return;
         this.status = new Status(data);
+        this.loadingStates.fetched = true;
         // Push CPU percent into history (clamped 0..100)
         const v = Math.max(0, Math.min(100, Number(data?.cpu ?? 0)))
         this.cpuHistory.push(v)
@@ -1223,8 +1235,12 @@
       },
       async fetchCpuHistoryBucket() {
         const bucket = this.cpuHistoryModal.bucket || 2
+        const requestId = ++this.cpuHistoryModal.requestId
         try {
           const msg = await HttpUtil.get(`/panel/api/server/cpuHistory/${bucket}`)
+          if (requestId !== this.cpuHistoryModal.requestId ||
+              bucket !== this.cpuHistoryModal.bucket ||
+              !this.cpuHistoryModal.visible) return
           if (msg.success && Array.isArray(msg.obj)) {
             const vals = []
             const labels = []
@@ -1362,14 +1378,15 @@
         });
       },
       async downloadCustomGeo(id) {
-        this.customGeoActionId = id;
+        if (this.customGeoPending[id]) return;
+        this.$set(this.customGeoPending, id, true);
         try {
           const msg = await HttpUtil.post(`/panel/api/custom-geo/download/${id}`);
           if (msg.success) {
             await this.loadCustomGeo();
           }
         } finally {
-          this.customGeoActionId = null;
+          this.$delete(this.customGeoPending, id);
         }
       },
       async updateAllCustomGeo() {
@@ -1391,10 +1408,14 @@
           class: themeSwitcher.currentTheme,
           cancelText: '{{ i18n "cancel"}}',
           onOk: async () => {
-            versionModal.hide();
             this.loading(true, '{{ i18n "pages.index.dontRefresh"}}');
-            await HttpUtil.post(`/panel/api/server/installXray/${version}`);
-            this.loading(false);
+            try {
+              const msg = await HttpUtil.post(`/panel/api/server/installXray/${version}`);
+              if (!msg || !msg.success) throw new Error('Xray install failed');
+              versionModal.hide();
+            } finally {
+              this.loading(false);
+            }
           },
         });
       },
@@ -1407,13 +1428,13 @@
           class: themeSwitcher.currentTheme,
           cancelText: '{{ i18n "cancel"}}',
           onOk: async () => {
-            panelUpdateModal.hide();
             this.loading(true, '{{ i18n "pages.index.dontRefresh"}}');
             const msg = await HttpUtil.post('/panel/api/server/updatePanel');
             if (!msg.success) {
               this.loading(false);
-              return;
+              throw new Error('Panel update failed');
             }
+            panelUpdateModal.hide();
             await PromiseUtil.sleep(15000);
             window.location.reload();
           },
@@ -1430,13 +1451,17 @@
           class: themeSwitcher.currentTheme,
           cancelText: '{{ i18n "cancel"}}',
           onOk: async () => {
-            versionModal.hide();
             this.loading(true, '{{ i18n "pages.index.dontRefresh"}}');
             const url = isSingleFile ?
               `/panel/api/server/updateGeofile/${fileName}` :
               `/panel/api/server/updateGeofile`;
-            await HttpUtil.post(url);
-            this.loading(false);
+            try {
+              const msg = await HttpUtil.post(url);
+              if (!msg || !msg.success) throw new Error('Geofile update failed');
+              versionModal.hide();
+            } finally {
+              this.loading(false);
+            }
           },
         });
       },
@@ -1457,35 +1482,39 @@
         }
       },
       async openLogs() {
-        if (logModal.loading) return;
+        const requestId = ++logModal.requestId;
         logModal.loading = true;
         try {
-          const msg = await HttpUtil.post('/panel/api/server/logs/' + logModal.rows, {
-            level: logModal.level,
-            syslog: logModal.syslog
-          });
-          if (!msg || !msg.success) return;
+          // Backend reads c.PostForm, so send form fields, not JSON.
+          const form = new FormData();
+          form.append('level', logModal.level);
+          form.append('syslog', String(logModal.syslog));
+          const msg = await HttpUtil.post('/panel/api/server/logs/' + logModal.rows, form);
+          if (requestId !== logModal.requestId || !msg || !msg.success) return;
           logModal.show(msg.obj);
-          await PromiseUtil.sleep(500);
         } finally {
-          logModal.loading = false;
+          if (requestId === logModal.requestId) {
+            logModal.loading = false;
+          }
         }
       },
       async openXrayLogs() {
-        if (xraylogModal.loading) return;
+        const requestId = ++xraylogModal.requestId;
         xraylogModal.loading = true;
         try {
-          const msg = await HttpUtil.post('/panel/api/server/xraylogs/' + xraylogModal.rows, {
-            filter: xraylogModal.filter,
-            showDirect: xraylogModal.showDirect,
-            showBlocked: xraylogModal.showBlocked,
-            showProxy: xraylogModal.showProxy
-          });
-          if (!msg || !msg.success) return;
+          // Backend reads c.PostForm, so send form fields, not JSON.
+          const form = new FormData();
+          form.append('filter', xraylogModal.filter || '');
+          form.append('showDirect', String(xraylogModal.showDirect));
+          form.append('showBlocked', String(xraylogModal.showBlocked));
+          form.append('showProxy', String(xraylogModal.showProxy));
+          const msg = await HttpUtil.post('/panel/api/server/xraylogs/' + xraylogModal.rows, form);
+          if (requestId !== xraylogModal.requestId || !msg || !msg.success) return;
           xraylogModal.show(msg.obj);
-          await PromiseUtil.sleep(500);
         } finally {
-          xraylogModal.loading = false;
+          if (requestId === xraylogModal.requestId) {
+            xraylogModal.loading = false;
+          }
         }
       },
       downloadXrayLogs() {
@@ -1534,7 +1563,9 @@
             credentials: 'same-origin',
             headers: { 'X-Requested-With': 'XMLHttpRequest' },
           });
-          if (!resp.ok) {
+          const contentType = resp.headers.get('Content-Type') || '';
+          if (!resp.ok || !/^application\/octet-stream(?:;|$)/i.test(contentType)) {
+            this.$message.error('{{ i18n "pages.index.getDatabaseError" }}');
             return;
           }
           const blob = await resp.blob();
@@ -1546,6 +1577,7 @@
           URL.revokeObjectURL(url);
         } catch (e) {
           console.error('export database failed', e);
+          this.$message.error('{{ i18n "pages.index.getDatabaseError" }}');
         }
       },
       importDatabase() {
@@ -1557,7 +1589,6 @@
           if (dbFile) {
             const formData = new FormData();
             formData.append('db', dbFile);
-            backupModal.hide();
             this.loading(true);
             const uploadMsg = await HttpUtil.post('/panel/api/server/importDB', formData, {
               headers: {
@@ -1567,6 +1598,10 @@
             this.loading(false);
             if (!uploadMsg.success) {
               return;
+            }
+            backupModal.hide();
+            if (typeof uploadMsg.obj === 'string' && uploadMsg.obj) {
+              this.$message.success(uploadMsg.obj, 5);
             }
             this.loading(true);
             const restartMsg = await HttpUtil.post("/panel/setting/restartPanel");
@@ -1581,19 +1616,32 @@
         fileInput.click();
       },
       startPolling() {
-        // Fallback polling mechanism
-        const pollInterval = setInterval(async () => {
+        // Fallback polling mechanism (single loop; error/disconnected
+        // callbacks may fire repeatedly)
+        if (this.pollInterval !== null) return;
+        this.pollInterval = setInterval(async () => {
           if (window.wsClient && window.wsClient.isConnected) {
-            clearInterval(pollInterval);
+            clearInterval(this.pollInterval);
+            this.pollInterval = null;
             return;
           }
+          if (this.pollBusy) return;
+          this.pollBusy = true;
           try {
             await this.getStatus();
           } catch (e) {
             console.error(e);
+          } finally {
+            this.pollBusy = false;
           }
         }, 2000);
       },
+    },
+    beforeDestroy() {
+      if (this.pollInterval !== null) {
+        clearInterval(this.pollInterval);
+        this.pollInterval = null;
+      }
     },
     async mounted() {
       if (window.location.protocol !== "https:") {

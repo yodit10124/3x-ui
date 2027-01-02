@@ -344,7 +344,7 @@ func getServerStatus(t *testing.T, engine *gin.Engine, cookies []*http.Cookie) *
 }
 
 // logout posts to /logout with the given cookies and expects the
-// 307 redirect to the login page.
+// 303 redirect to the login page (POST -> GET; 307 would re-POST).
 // TestSessionPasswordHashBackfill: a session row created before the
 // password-hash column existed (empty hash) self-heals on its first
 // authenticated request, so the WebSocket sweeper does not keep
@@ -399,8 +399,8 @@ func logout(t *testing.T, engine *gin.Engine, cookies []*http.Cookie) {
 	}
 	rec := httptest.NewRecorder()
 	engine.ServeHTTP(rec, req)
-	if rec.Code != http.StatusTemporaryRedirect {
-		t.Fatalf("logout: status %d, want 307", rec.Code)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("logout: status %d, want 303", rec.Code)
 	}
 }
 
@@ -722,8 +722,8 @@ func TestSensitiveResponsesAreNoStore(t *testing.T) {
 	}
 	rec = httptest.NewRecorder()
 	engine.ServeHTTP(rec, req)
-	if rec.Code != http.StatusTemporaryRedirect {
-		t.Fatalf("logout: %d, want 307", rec.Code)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("logout: %d, want 303", rec.Code)
 	}
 	assertNoStore(t, "logout", rec)
 
