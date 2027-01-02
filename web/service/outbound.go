@@ -191,7 +191,10 @@ func (s *OutboundService) TestOutbound(outboundJSON string, testURL string, allO
 	}
 
 	// Copy all outbounds as-is, add only test inbound and route rule
-	testConfig := s.createTestConfig(outboundTag, allOutbounds, testPort)
+	testConfig, err := s.createTestConfig(outboundTag, allOutbounds, testPort)
+	if err != nil {
+		return &TestOutboundResult{Success: false, Error: err.Error()}, nil
+	}
 
 	// Use a temporary config file so the main config.json is never overwritten
 	testConfigPath, err := createTestConfigPath()
@@ -261,7 +264,7 @@ func (s *OutboundService) TestOutbound(outboundJSON string, testURL string, allO
 
 // createTestConfig creates a test config by copying all outbounds unchanged and adding
 // only the test inbound (SOCKS) and a route rule that sends traffic to the given outbound tag.
-func (s *OutboundService) createTestConfig(outboundTag string, allOutbounds []any, testPort int) *xray.Config {
+func (s *OutboundService) createTestConfig(outboundTag string, allOutbounds []any, testPort int) (*xray.Config, error) {
 	// Test inbound (SOCKS proxy) - only addition to inbounds
 	testInbound := xray.InboundConfig{
 		Tag:      "test-inbound",
@@ -328,8 +331,10 @@ func (s *OutboundService) createTestConfig(outboundTag string, allOutbounds []an
 		Policy:          json_util.RawMessage(`{}`),
 		Stats:           json_util.RawMessage(`{}`),
 	}
-
-	return cfg
+	if err := normalizeOutboundConfigs(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 // testConnection tests the connection through the proxy and measures delay.

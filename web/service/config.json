@@ -29,8 +29,12 @@
       "tag": "direct",
       "protocol": "freedom",
       "settings": {
-        "domainStrategy": "AsIs",
         "redirect": ""
+      },
+      "streamSettings": {
+        "sockopt": {
+          "domainStrategy": "AsIs"
+        }
       }
     },
     {

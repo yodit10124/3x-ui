@@ -214,6 +214,12 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 		inboundConfig := inbound.GenXrayInboundConfig()
 		xrayConfig.InboundConfigs = append(xrayConfig.InboundConfigs, *inboundConfig)
 	}
+	// Newer Xray cores reject nested outbound settings (vnext/servers);
+	// normalize stored legacy outbounds to the flat form at generation
+	// time so existing configs keep working without manual edits.
+	if err := normalizeOutboundConfigs(xrayConfig); err != nil {
+		return nil, err
+	}
 	return xrayConfig, nil
 }
 

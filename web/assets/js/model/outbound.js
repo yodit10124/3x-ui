@@ -1809,6 +1809,36 @@ Outbound.DNSSettings = class extends CommonClass {
         return json;
     }
 };
+
+// FlatSettings reads legacy nested outbound settings (vnext/servers)
+// and flat settings alike; toJson always emits the flat form newer
+// Xray cores require. Unknown fields are preserved via _extra.
+Outbound.FlatSettings = class {
+    static read(json = {}, containerKey, flattenUsers = false) {
+        const result = { ...(json || {}) };
+        const endpoints = result[containerKey];
+        if (!Array.isArray(endpoints) || endpoints.length === 0) {
+            delete result[containerKey];
+            return result;
+        }
+        const endpoint = { ...(endpoints[0] || {}) };
+        let user = {};
+        if (flattenUsers && Array.isArray(endpoint.users) && endpoint.users.length > 0) {
+            user = { ...(endpoint.users[0] || {}) };
+        }
+        delete endpoint.users;
+        delete result[containerKey];
+        return { ...endpoint, ...user, ...result };
+    }
+    static extras(json, knownKeys) {
+        const known = new Set(knownKeys);
+        return Object.fromEntries(Object.entries(json || {}).filter(([k]) => !known.has(k)));
+    }
+    static write(extra, fields) {
+        return Object.fromEntries(Object.entries({ ...(extra || {}), ...fields })
+            .filter(([, v]) => v !== undefined));
+    }
+};
 Outbound.VmessSettings = class extends CommonClass {
     constructor(address, port, id, security) {
         super();
@@ -1819,29 +1849,19 @@ Outbound.VmessSettings = class extends CommonClass {
     }
 
     static fromJson(json = {}) {
-        if (!ObjectUtil.isArrEmpty(json.vnext)) {
-            const v = json.vnext[0] || {};
-            const u = ObjectUtil.isArrEmpty(v.users) ? {} : v.users[0];
-            return new Outbound.VmessSettings(
-                v.address,
-                v.port,
-                u.id,
-                u.security,
-            );
-        }
+        const flat = Outbound.FlatSettings.read(json, 'vnext', true);
+        const obj = new Outbound.VmessSettings(flat.address, flat.port, flat.id, flat.security);
+        obj._extra = Outbound.FlatSettings.extras(flat, ['address', 'port', 'id', 'security']);
+        return obj;
     }
 
     toJson() {
-        return {
-            vnext: [{
-                address: this.address,
-                port: this.port,
-                users: [{
-                    id: this.id,
-                    security: this.security
-                }]
-            }]
-        };
+        return Outbound.FlatSettings.write(this._extra, {
+            address: this.address,
+            port: this.port,
+            id: this.id,
+            security: this.security,
+        });
     }
 };
 Outbound.VLESSSettings = class extends CommonClass {
@@ -1858,17 +1878,21 @@ Outbound.VLESSSettings = class extends CommonClass {
     }
 
     static fromJson(json = {}) {
-        if (ObjectUtil.isEmpty(json.address) || ObjectUtil.isEmpty(json.port)) return new Outbound.VLESSSettings();
-        return new Outbound.VLESSSettings(
-            json.address,
-            json.port,
-            json.id,
-            json.flow,
-            json.encryption,
-            json.reverse?.tag || '',
-            json.testpre || 0,
-            json.testseed && json.testseed.length >= 4 ? json.testseed : [900, 500, 900, 256]
+        const flat = Outbound.FlatSettings.read(json, 'vnext', true);
+        if (ObjectUtil.isEmpty(flat.address) || ObjectUtil.isEmpty(flat.port)) return new Outbound.VLESSSettings();
+        const obj = new Outbound.VLESSSettings(
+            flat.address,
+            flat.port,
+            flat.id,
+            flat.flow,
+            flat.encryption,
+            flat.reverse?.tag || '',
+            flat.testpre || 0,
+            flat.testseed && flat.testseed.length >= 4 ? flat.testseed : [900, 500, 900, 256]
         );
+        obj._extra = Outbound.FlatSettings.extras(flat,
+            ['address', 'port', 'id', 'flow', 'encryption', 'reverse', 'testpre', 'testseed']);
+        return obj;
     }
 
     toJson() {
@@ -1882,6 +1906,8 @@ Outbound.VLESSSettings = class extends CommonClass {
         if (!ObjectUtil.isEmpty(this.reverseTag)) {
             result.reverse = { tag: this.reverseTag };
         }
+        Object.assign(result, Object.fromEntries(Object.entries(this._extra || {})
+            .filter(([k]) => !(k in result))));
         // Only include Vision settings when flow is set
         if (this.flow && this.flow !== '') {
             if (this.testpre > 0) {
@@ -1903,22 +1929,18 @@ Outbound.TrojanSettings = class extends CommonClass {
     }
 
     static fromJson(json = {}) {
-        if (ObjectUtil.isArrEmpty(json.servers)) return new Outbound.TrojanSettings();
-        return new Outbound.TrojanSettings(
-            json.servers[0].address,
-            json.servers[0].port,
-            json.servers[0].password,
-        );
+        const flat = Outbound.FlatSettings.read(json, 'servers');
+        const obj = new Outbound.TrojanSettings(flat.address, flat.port, flat.password);
+        obj._extra = Outbound.FlatSettings.extras(flat, ['address', 'port', 'password']);
+        return obj;
     }
 
     toJson() {
-        return {
-            servers: [{
-                address: this.address,
-                port: this.port,
-                password: this.password,
-            }],
-        };
+        return Outbound.FlatSettings.write(this._extra, {
+            address: this.address,
+            port: this.port,
+            password: this.password,
+        });
     }
 };
 Outbound.ShadowsocksSettings = class extends CommonClass {
@@ -1933,29 +1955,23 @@ Outbound.ShadowsocksSettings = class extends CommonClass {
     }
 
     static fromJson(json = {}) {
-        let servers = json.servers;
-        if (ObjectUtil.isArrEmpty(servers)) servers = [{}];
-        return new Outbound.ShadowsocksSettings(
-            servers[0].address,
-            servers[0].port,
-            servers[0].password,
-            servers[0].method,
-            servers[0].uot,
-            servers[0].UoTVersion,
-        );
+        const flat = Outbound.FlatSettings.read(json, 'servers');
+        const obj = new Outbound.ShadowsocksSettings(
+            flat.address, flat.port, flat.password, flat.method, flat.uot, flat.UoTVersion);
+        obj._extra = Outbound.FlatSettings.extras(flat,
+            ['address', 'port', 'password', 'method', 'uot', 'UoTVersion']);
+        return obj;
     }
 
     toJson() {
-        return {
-            servers: [{
-                address: this.address,
-                port: this.port,
-                password: this.password,
-                method: this.method,
-                uot: this.uot,
-                UoTVersion: this.UoTVersion,
-            }],
-        };
+        return Outbound.FlatSettings.write(this._extra, {
+            address: this.address,
+            port: this.port,
+            password: this.password,
+            method: this.method,
+            uot: this.uot,
+            UoTVersion: this.UoTVersion,
+        });
     }
 };
 
@@ -1969,24 +1985,19 @@ Outbound.SocksSettings = class extends CommonClass {
     }
 
     static fromJson(json = {}) {
-        let servers = json.servers;
-        if (ObjectUtil.isArrEmpty(servers)) servers = [{ users: [{}] }];
-        return new Outbound.SocksSettings(
-            servers[0].address,
-            servers[0].port,
-            ObjectUtil.isArrEmpty(servers[0].users) ? '' : servers[0].users[0].user,
-            ObjectUtil.isArrEmpty(servers[0].users) ? '' : servers[0].users[0].pass,
-        );
+        const flat = Outbound.FlatSettings.read(json, 'servers', true);
+        const obj = new Outbound.SocksSettings(flat.address, flat.port, flat.user || '', flat.pass || '');
+        obj._extra = Outbound.FlatSettings.extras(flat, ['address', 'port', 'user', 'pass']);
+        return obj;
     }
 
     toJson() {
-        return {
-            servers: [{
-                address: this.address,
-                port: this.port,
-                users: ObjectUtil.isEmpty(this.user) ? [] : [{ user: this.user, pass: this.pass }],
-            }],
-        };
+        const fields = { address: this.address, port: this.port };
+        if (!ObjectUtil.isEmpty(this.user)) {
+            fields.user = this.user;
+            fields.pass = this.pass;
+        }
+        return Outbound.FlatSettings.write(this._extra, fields);
     }
 };
 Outbound.HttpSettings = class extends CommonClass {
@@ -1999,24 +2010,19 @@ Outbound.HttpSettings = class extends CommonClass {
     }
 
     static fromJson(json = {}) {
-        let servers = json.servers;
-        if (ObjectUtil.isArrEmpty(servers)) servers = [{ users: [{}] }];
-        return new Outbound.HttpSettings(
-            servers[0].address,
-            servers[0].port,
-            ObjectUtil.isArrEmpty(servers[0].users) ? '' : servers[0].users[0].user,
-            ObjectUtil.isArrEmpty(servers[0].users) ? '' : servers[0].users[0].pass,
-        );
+        const flat = Outbound.FlatSettings.read(json, 'servers', true);
+        const obj = new Outbound.HttpSettings(flat.address, flat.port, flat.user || '', flat.pass || '');
+        obj._extra = Outbound.FlatSettings.extras(flat, ['address', 'port', 'user', 'pass']);
+        return obj;
     }
 
     toJson() {
-        return {
-            servers: [{
-                address: this.address,
-                port: this.port,
-                users: ObjectUtil.isEmpty(this.user) ? [] : [{ user: this.user, pass: this.pass }],
-            }],
-        };
+        const fields = { address: this.address, port: this.port };
+        if (!ObjectUtil.isEmpty(this.user)) {
+            fields.user = this.user;
+            fields.pass = this.pass;
+        }
+        return Outbound.FlatSettings.write(this._extra, fields);
     }
 };
 
